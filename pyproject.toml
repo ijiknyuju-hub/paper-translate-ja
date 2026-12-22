@@ -1,0 +1,13 @@
+[project]
+name = "paper-translate-ja"
+version = "0.2.0"
+description = "Full academic paper translation pipeline (PDF/TeX -> LuaLaTeX jlreq PDF & Markdown) for Claude Code / AI agents"
+requires-python = ">=3.11"
+dependencies = [
+    "pymupdf>=1.24.0",
+    "pillow>=10.0.0",
+    "pylatexenc>=2.10",
+]
+
+[tool.uv]
+package = false

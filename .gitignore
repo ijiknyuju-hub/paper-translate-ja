@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+uv.lock
+.pytest_cache/
+.DS_Store
+Thumbs.db
+work/
+output/
+models/
+*.pdf
+*.bak
+*.rejected
