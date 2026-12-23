@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Python 3.11
+        run: uv python install 3.11
+
+      - name: Sync project dependencies
+        run: uv sync
+
+      - name: Run unit tests
+        run: uv run python -B -m unittest discover -s tests -p "test_*.py"
+
+      - name: Install skill to both targets
+        run: uv run python setup/install_skill.py --target both --clean
+
+      - name: Smoke-test installed skill outside repo (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $script = Join-Path $env:USERPROFILE ".claude\skills\paper-ja\scripts\paper_ja.py"
+          if (-not (Test-Path $script)) { throw "Installed skill script not found: $script" }
+          $agentsScript = Join-Path $env:USERPROFILE ".agents\skills\paper-ja\scripts\paper_ja.py"
+          if (-not (Test-Path $agentsScript)) { throw "Agents skill script not found: $agentsScript" }
+          Push-Location $env:RUNNER_TEMP
+          try {
+            $json = (& uv run --script $script doctor --json | Out-String)
+          } finally {
+            Pop-Location
+          }
+          $report = $json | ConvertFrom-Json
+          if (-not $report.python.ok) {
+            throw "Expected python.ok == true, got: $json"
+          }
+          exit 0
+
+      - name: Smoke-test installed skill outside repo (Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          SCRIPT="$HOME/.claude/skills/paper-ja/scripts/paper_ja.py"
+          test -f "$SCRIPT"
+          test -f "$HOME/.agents/skills/paper-ja/scripts/paper_ja.py"
+          OUT="$(cd "$RUNNER_TEMP" && uv run --script "$SCRIPT" doctor --json || true)"
+          uv run python -c 'import json, sys; r = json.loads(sys.argv[1]); assert r["python"]["ok"] is True, r' "$OUT"
