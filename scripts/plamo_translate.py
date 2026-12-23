@@ -16,8 +16,11 @@ from __future__ import annotations
 import atexit
 from collections import Counter
 import csv
-import hashlib
+import datetime
 import io
+import functools
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 import json
 import os
 from pathlib import Path
@@ -29,13 +32,34 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
-from paper_ir import is_reference_stem
+import platform_config
+from common import (atomic_write_json, atomic_write_text, cell_math_matches, configure_utf8_stdio,
+                    extract_cell_math_spans, sha256_text, strip_cell_math_spans, strip_digit_commas, sub_cell_math_spans)
+from auto_glossary import (
+    apply_source_typos,
+    canonical_term,
+    is_generic_single_word,
+    load_glossary_data,
+    term_matches,
+)
+from paper_ir import is_reference_stem, list_table_tsvs
+
+
+DEFAULT_API_MODEL = "plamo-3.0-translate-trial"
+TRIAL_ENDED_ON = datetime.date(2027, 2, 1)  # first local day after the free trial
+TRIAL_ENDED_MESSAGE = (
+    "PLaMo free trial model 'plamo-3.0-translate-trial' has ended (2027-01-31). "
+    "Set PLAMO_API_MODEL=plamo-3.0-translate (paid ZDR plan) or use --backend local."
+)
+DEFAULT_API_URL = "https://api.platform.preferredai.jp/v1/chat/completions"
+MAX_GLOSSARY_LINES = 16
+NORMALIZATION_VERSION = "source-typos-v1"
 
 
 PLACEHOLDER_RE = re.compile(r"⟦(?:EQ|IM|TABLE|FIG):[A-Za-z0-9._-]+⟧")
-INLINE_DOLLAR_RE = re.compile(r"\$(?!\s)(?:\\.|[^$\\])+(?<!\s)\$")
 NUMBER_RE = re.compile(
     r"(?<![A-Za-z0-9_.])[+\-−]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?(?![A-Za-z0-9_]|\.\d)"
 )
@@ -53,78 +77,19 @@ DEFAULT_DOMAIN_TERMS: tuple[tuple[str, str], ...] = (
     ("ride-sourcing", "配車サービス"),
     ("generalized cost", "一般化費用"),
     ("variational inequality", "変分不等式"),
+    ("disutility", "不効用"),
+    ("queuing", "待ち行列"),
+    ("departure time", "出発時刻"),
+    ("arrival time", "到着時刻"),
 )
 
 
-def _sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
 def discover_llama_server() -> Path:
-    override = os.environ.get("PLAMO_LLAMA_SERVER", "").strip()
-    if override and Path(override).is_file():
-        return Path(override)
-    exe = "llama-server.exe" if os.name == "nt" else "llama-server"
-    in_path = shutil.which(exe) or shutil.which("llama-server")
-    if in_path:
-        return Path(in_path)
-    search_roots = [
-        Path.home() / ".lmstudio/extensions/backends",
-        Path.home() / ".cache/paper-translate-ja/llama.cpp",
-    ]
-    if os.name == "nt":
-        for env_k in ("LOCALAPPDATA", "APPDATA", "USERPROFILE"):
-            b = os.environ.get(env_k, "").strip()
-            if b:
-                search_roots.append(Path(b) / ".lmstudio/extensions/backends")
-                search_roots.append(Path(b) / "LM-Studio/extensions/backends")
-                search_roots.append(Path(b) / "paper-translate-ja/llama.cpp")
-    for root in search_roots:
-        if not root.is_dir():
-            continue
-        direct = root / exe
-        if direct.is_file():
-            return direct
-        candidates = sorted(
-            root.rglob(exe),
-            key=lambda p: p.parent.stat().st_mtime,
-            reverse=True,
-        )
-        if candidates:
-            return candidates[0]
-    raise FileNotFoundError(
-        f"Could not find {exe} on PATH or under LM Studio / cache directories (set PLAMO_LLAMA_SERVER)"
-    )
+    return platform_config.resolve_llama_server_bin()
 
 
 def discover_plamo_gguf(prefer_size: str = "8b") -> Path:
-    override = os.environ.get("PLAMO_GGUF_PATH", "").strip()
-    if override and Path(override).is_file():
-        return Path(override)
-    want = prefer_size.lower()
-    tag_pat = re.compile(r"(?<![.\d])" + re.escape(want) + r"(?!\w)")
-    search_dirs = [
-        Path.home() / ".lmstudio/models/pfnet",
-        Path.home() / ".cache/paper-translate-ja/models",
-        Path.home() / ".cache/lm-studio/models/pfnet",
-    ]
-    if os.name == "nt":
-        for env_k in ("LOCALAPPDATA", "USERPROFILE"):
-            b = os.environ.get(env_k, "").strip()
-            if b:
-                search_dirs.append(Path(b) / ".lmstudio/models/pfnet")
-                search_dirs.append(Path(b) / "paper-translate-ja/models")
-    for d in search_dirs:
-        if not d.is_dir():
-            continue
-        for g in sorted(d.rglob("*.gguf")):
-            low = g.name.lower()
-            if "plamo" in low and "translate" in low and tag_pat.search(low):
-                return g
-    raise FileNotFoundError(
-        f"Could not find PLaMo 3 Translate {prefer_size} GGUF under LM Studio or cache directories "
-        "(pass --size 2b/8b, set PLAMO_GGUF_PATH, or use --backend api / Claude direct translation)"
-    )
+    return platform_config.resolve_plamo_gguf(prefer_size)
 
 
 def _pick_free_port() -> int:
@@ -133,25 +98,46 @@ def _pick_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _server_has_matching_plamo(base_url: str, prefer_size: str) -> str | None:
+def _server_model_id(base_url: str, accepted: set[str]) -> str | None:
+    """Return a loaded model id only on an exact name match."""
     try:
         with urllib.request.urlopen(f"{base_url.rstrip('/')}/v1/models", timeout=1.5) as r:
             data = json.load(r)
-        tag_pat = re.compile(r"(?<![.\d])" + re.escape(prefer_size.lower()) + r"(?!\w)")
         for item in data.get("data", []):
             mid = str(item.get("id", ""))
-            low = mid.lower()
-            if "plamo" in low and "translate" in low and tag_pat.search(low):
+            if mid in accepted:
                 return mid
     except Exception:
         return None
     return None
 
 
+def _is_loopback(url: str) -> bool:
+    return urllib.parse.urlparse(url).hostname in ("127.0.0.1", "localhost", "::1")
+
+
+def _local_base_url() -> str:
+    base = os.environ.get("PLAMO_LOCAL_BASE", "").strip()
+    if base:
+        return base
+    # PLAMO_API_BASE also overrides the official API; never send local-format payloads to a remote host.
+    base = os.environ.get("PLAMO_API_BASE", "").strip()
+    return base if base and _is_loopback(base) else "http://127.0.0.1:1234"
+
+
 class PlamoServerManager:
     """Spawn headless llama-server on demand and guarantee clean teardown on exit or signal."""
 
-    def __init__(self, ctx_size: int = 16384, prefer_size: str = "8b"):
+    backend_kind = "local_gguf"
+
+    def __init__(self, ctx_size: int = 16384, prefer_size: str = "8b", gguf: Path | None = None):
+        explicit = str(gguf) if gguf else os.environ.get("PLAMO_GGUF_PATH", "").strip()
+        self.gguf_path: Path | None = Path(explicit).expanduser() if explicit else None
+        if self.gguf_path and not self.gguf_path.is_file():
+            raise FileNotFoundError(f"GGUF not found: {self.gguf_path}")
+        self.explicit_gguf = self.gguf_path is not None
+        self.identity: dict = {}
+        self.calls: list[dict] = []
         self.ctx_size = ctx_size
         self.prefer_size = prefer_size
         self.proc: subprocess.Popen | None = None
@@ -165,20 +151,33 @@ class PlamoServerManager:
         raise SystemExit(128 + signum)
 
     def __enter__(self) -> "PlamoServerManager":
-        existing_base = os.environ.get("PLAMO_API_BASE", "http://127.0.0.1:1234")
-        existing_model = _server_has_matching_plamo(existing_base, self.prefer_size)
+        gguf_path = self.gguf_path
+        if gguf_path is None:
+            try:
+                gguf_path = discover_plamo_gguf(self.prefer_size)
+            except FileNotFoundError:
+                gguf_path = None
+        accepted = {gguf_path.name, gguf_path.stem} if gguf_path else set()
+        if not self.explicit_gguf:
+            accepted.add(f"plamo-3-translate-{self.prefer_size}")
+        existing_base = _local_base_url()
+        existing_model = _server_model_id(existing_base, accepted)
         if existing_model:
             self.base_url = existing_base.rstrip("/")
             self.model_id = existing_model
+            if gguf_path and existing_model in (gguf_path.name, gguf_path.stem):
+                self.identity = {"gguf": gguf_path.name, "bytes": gguf_path.stat().st_size}
+            else:
+                self.identity = {"gguf": None, "bytes": None, "reused_model_id": existing_model}
             return self
 
         server_bin = discover_llama_server()
-        gguf_path = discover_plamo_gguf(self.prefer_size)
+        if gguf_path is None:
+            gguf_path = discover_plamo_gguf(self.prefer_size)
         port = _pick_free_port()
         self.base_url = f"http://127.0.0.1:{port}"
-        m_sz = re.search(r"(?<![.\d])(2b|8b)(?!\w)", gguf_path.name.lower())
-        actual_sz = m_sz.group(1) if m_sz else self.prefer_size.lower()
-        self.model_id = f"plamo-3-translate-{actual_sz}"
+        self.model_id = gguf_path.stem
+        self.identity = {"gguf": gguf_path.name, "bytes": gguf_path.stat().st_size}
 
         cmd = [
             str(server_bin),
@@ -192,13 +191,8 @@ class PlamoServerManager:
         ]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         atexit.register(self.close)
-        try:
-            if hasattr(signal, "SIGTERM"):
-                self._prev_sigterm = signal.signal(signal.SIGTERM, self._handle_signal)
-            if hasattr(signal, "SIGINT"):
-                self._prev_sigint = signal.signal(signal.SIGINT, self._handle_signal)
-        except (ValueError, OSError, AttributeError):
-            pass
+        self._prev_sigterm = signal.signal(signal.SIGTERM, self._handle_signal)
+        self._prev_sigint = signal.signal(signal.SIGINT, self._handle_signal)
 
         deadline = time.time() + 45.0
         ready = False
@@ -229,16 +223,10 @@ class PlamoServerManager:
                     pass
         self.proc = None
         if self._prev_sigterm is not None:
-            try:
-                signal.signal(signal.SIGTERM, self._prev_sigterm)
-            except (ValueError, OSError, AttributeError):
-                pass
+            signal.signal(signal.SIGTERM, self._prev_sigterm)
             self._prev_sigterm = None
         if self._prev_sigint is not None:
-            try:
-                signal.signal(signal.SIGINT, self._prev_sigint)
-            except (ValueError, OSError, AttributeError):
-                pass
+            signal.signal(signal.SIGINT, self._prev_sigint)
             self._prev_sigint = None
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -276,41 +264,138 @@ class PlamoServerManager:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        t0 = time.time()
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.load(resp)
+        self.calls.append(_call_record(data, time.time() - t0))
+        return _extract_content(data), data
 
-        choice = data["choices"][0]
-        if choice.get("finish_reason") == "length":
-            raise RuntimeError("PLaMo output truncated (finish_reason=length); chunk exceeds context budget")
-        content = choice["message"]["content"]
-        if not isinstance(content, str) or not content.strip():
-            raise RuntimeError("PLaMo returned empty translation")
-        return content.strip(), data
+
+def _extract_content(data: dict) -> str:
+    choice = data["choices"][0]
+    if choice.get("finish_reason") == "length":
+        raise RuntimeError("PLaMo output truncated (finish_reason=length); chunk exceeds context budget")
+    content = choice["message"]["content"]
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("PLaMo returned empty translation")
+    return content.strip()
+
+
+def _call_record(data: dict, elapsed: float) -> dict:
+    usage = data.get("usage") or {}
+    return {
+        "model": data.get("model"),
+        "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+        "completion_tokens": int(usage.get("completion_tokens") or 0),
+        "elapsed_sec": elapsed,
+    }
+
+
+def _summarize_calls(calls: list[dict]) -> dict:
+    return {
+        "requests": len(calls),
+        "response_models": sorted({str(c["model"]) for c in calls if c.get("model")}),
+        "prompt_tokens": sum(c["prompt_tokens"] for c in calls),
+        "completion_tokens": sum(c["completion_tokens"] for c in calls),
+        "request_sec": round(sum(c["elapsed_sec"] for c in calls), 2),
+    }
+
+
+def _load_api_key() -> str:
+    return platform_config.resolve_plamo_api_key()
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # never forward Authorization to another host
+        return None
+
+
+def resolve_api_model(explicit: str | None = None) -> str:
+    """--api-model -> PLAMO_API_MODEL -> settings `api_model` -> the trial default."""
+    return (explicit or os.environ.get("PLAMO_API_MODEL", "").strip()
+            or str(platform_config.load_user_settings().get("api_model") or "").strip() or DEFAULT_API_MODEL)
+
+
+def _trial_has_ended(exc: urllib.error.HTTPError) -> bool:
+    if exc.code == 404:
+        return True
+    if datetime.date.today() < TRIAL_ENDED_ON:
+        return False
+    try:
+        body = exc.read().decode("utf-8", "replace")[:2000]  # inspected only, never echoed
+    except Exception:
+        return False
+    if exc.code == 400:  # also means a bad payload: require the body to blame the model
+        return "model" in body.lower() and bool(
+            re.search(r"not[ _]found|does not exist|invalid[ _]model", body, re.I))
+    return bool(re.search(r"model_not_found|model[^.]{0,80}(?:not found|does not exist|unavailable)", body, re.I))
+
+
+def _api_url() -> str:
+    base = os.environ.get("PLAMO_API_BASE", "").strip().rstrip("/")
+    if not base:
+        return DEFAULT_API_URL
+    if not (base.startswith("https://") or _is_loopback(base)):
+        raise RuntimeError("PLAMO_API_BASE must be https (or loopback) for the api backend")
+    if base.endswith("/chat/completions"):
+        return base
+    return base + ("/chat/completions" if base.endswith("/v1") else "/v1/chat/completions")
+
+
+def build_api_payload(
+    model: str,
+    user_text: str,
+    glossary_lines: list[str] | None = None,
+    context_text: str = "",
+    form: str = "plain",
+    temperature: float = 0.0,
+) -> dict:
+    """Official API: user role only; `system` and `cache_prompt` are rejected with HTTP 400."""
+    kwargs: dict = {"target_lang": "ja", "source_lang": "en", "form": form}
+    glossary = []
+    for line in glossary_lines or []:
+        src, sep, tgt = line.removeprefix("glossary=").partition(" => ")
+        if sep:
+            glossary.append({"source": src, "target": tgt})
+    if glossary:
+        kwargs["glossary"] = glossary
+    if context_text.strip():
+        kwargs["context"] = context_text.strip()
+    return {
+        "model": model,
+        "messages": [{"role": "user", "content": user_text}],
+        "chat_template_kwargs": kwargs,
+        "temperature": temperature,
+    }
 
 
 class PlamoApiClient:
-    """Official PLaMo 3 Translate API client (works on any Windows/Mac/Linux PC without local GPU/RAM)."""
+    """Official PLaMo API backend with the same `translate_raw` surface as the local server."""
 
-    def __init__(self, api_key: str | None = None, api_url: str | None = None, model_id: str | None = None):
-        self.api_key = (api_key or os.environ.get("PLAMO_API_KEY", "")).strip()
-        if not self.api_key:
-            raise RuntimeError("PLAMO_API_KEY is not set")
-        self.api_url = (
-            api_url
-            or os.environ.get("PLAMO_API_URL", "").strip()
-            or "https://platform.preferredai.jp/api/completion/v1/chat/completions"
-        )
-        self.model_id = (
-            model_id
-            or os.environ.get("PLAMO_API_MODEL", "").strip()
-            or "plamo-3-translate"
-        )
+    backend_kind = "official_api"
+
+    def __init__(self, api_model: str | None = None):
+        api_model = resolve_api_model(api_model)
+        self.model_id = api_model
+        self.identity = {"api_model": api_model}
+        self._local = threading.local()
+        self._key = ""
+        self.url = ""
+
+    @property
+    def calls(self) -> list[dict]:
+        """Per-thread call log, so parallel section workers never mix or clear each other's usage."""
+        if not hasattr(self._local, "calls"):
+            self._local.calls = []
+        return self._local.calls
 
     def __enter__(self) -> "PlamoApiClient":
+        self.url = _api_url()
+        self._key = _load_api_key()
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        return None
+        self._key = ""
 
     def translate_raw(
         self,
@@ -319,84 +404,168 @@ class PlamoApiClient:
         context_text: str = "",
         form: str = "plain",
         temperature: float = 0.0,
-        timeout: int = 300,
+        timeout: int = 90,
     ) -> tuple[str, dict]:
-        header = ["[plamo-translate]", "target_lang=ja", f"form={form}"]
-        if glossary_lines:
-            header.extend(glossary_lines)
-        header.append("---")
-        sys_prompt = "\n".join(header)
-        if context_text.strip():
-            sys_prompt += "\n" + context_text.strip()
+        payload = build_api_payload(self.model_id, user_text, glossary_lines, context_text, form, temperature)
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        opener = urllib.request.build_opener(_NoRedirect)
+        t0 = time.time()
+        for attempt in range(5):
+            req = urllib.request.Request(self.url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+            req.add_unredirected_header("Authorization", f"Bearer {self._key}")
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    data = json.load(resp)
+                break
+            except urllib.error.HTTPError as exc:
+                if (exc.code == 429 or 500 <= exc.code < 600) and attempt < 4:
+                    time.sleep(2 ** (attempt + 1))
+                    continue
+                if self.model_id == DEFAULT_API_MODEL and _trial_has_ended(exc):
+                    raise RuntimeError(TRIAL_ENDED_MESSAGE) from None
+                # Server bodies are deliberately not echoed (they may reflect request headers).
+                raise RuntimeError(f"PLaMo API request failed: HTTP {exc.code}") from None
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:  # dropped connection
+                if attempt < 4:
+                    time.sleep(2 ** (attempt + 1))
+                    continue
+                raise RuntimeError(f"PLaMo API request failed: {type(exc).__name__}") from None
+        self.calls.append(_call_record(data, time.time() - t0))
+        return _extract_content(data), data
 
-        payload = {
-            "model": self.model_id,
-            "temperature": temperature,
-            "messages": [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_text},
-            ],
-        }
-        req = urllib.request.Request(
-            self.api_url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.load(resp)
-        choice = data["choices"][0]
-        if choice.get("finish_reason") == "length":
-            raise RuntimeError("PLaMo API output truncated (finish_reason=length)")
-        content = choice["message"]["content"]
-        if not isinstance(content, str) or not content.strip():
-            raise RuntimeError("PLaMo API returned empty translation")
-        return content.strip(), data
+
+def make_backend(
+    backend: str | None = None,
+    prefer_size: str = "8b",
+    gguf: Path | None = None,
+    api_model: str | None = None,
+    ctx_size: int = 16384,
+):
+    kind = (backend or os.environ.get("PLAMO_BACKEND", "").strip() or "local").lower()
+    if kind == "auto":
+        try:
+            if not gguf:
+                discover_plamo_gguf(prefer_size)
+            discover_llama_server()
+            kind = "local"
+        except FileNotFoundError:
+            kind = "api"
+        print(f"[plamo] --backend auto selected: {kind}", file=sys.stderr)
+    if kind == "api":
+        if gguf:
+            raise ValueError("--gguf cannot be combined with the api backend")
+        return PlamoApiClient(api_model)
+    if kind != "local":
+        raise ValueError(f"Unknown backend: {kind!r} (auto, local, api)")
+    return PlamoServerManager(ctx_size=ctx_size, prefer_size=prefer_size, gguf=gguf)
+
+
+
+class _Entry(tuple):
+    """(en, ja) pair that remembers whether it came from the built-in domain list."""
+
+    is_default = False
 
 
 def _load_glossary_entries(glossary_path: Path | None) -> tuple[list[tuple[str, str]], dict[str, str]]:
     entries: list[tuple[str, str]] = []
     exact_map: dict[str, str] = {}
-    if glossary_path and glossary_path.is_file():
-        raw = json.loads(glossary_path.read_text(encoding="utf-8"))
-        terms = raw if isinstance(raw, list) else raw.get("terms", [])
-        if isinstance(terms, dict):
-            for en_k, ja_v in terms.items():
-                en = str(en_k or "").strip()
-                ja = (ja_v[0] if isinstance(ja_v, list) and ja_v else str(ja_v or "")).strip()
-                if en and ja:
-                    entries.append((en, ja))
-                    exact_map[en.lower()] = ja
-        else:
-            for item in terms:
-                if not isinstance(item, dict):
-                    continue
-                en = str(item.get("en") or "").strip()
-                ja_raw = item.get("ja") or item.get("ja_required")
-                ja = (ja_raw[0] if isinstance(ja_raw, list) and ja_raw else str(ja_raw or "")).strip()
-                if en and ja:
-                    entries.append((en, ja))
-                    exact_map[en.lower()] = ja
+    terms, _ = load_glossary_data(glossary_path)
+    for term in terms:
+        if term["ja"]:
+            entries.append(_Entry((term["en"], term["ja"])))
+            exact_map[term["en"].lower()] = term["ja"]
     for en_def, ja_def in DEFAULT_DOMAIN_TERMS:
         if en_def.lower() not in exact_map:
-            entries.append((en_def, ja_def))
+            entry = _Entry((en_def, ja_def))
+            entry.is_default = True
+            entries.append(entry)
             exact_map[en_def.lower()] = ja_def
     return entries, exact_map
 
 
-def _matched_glossary_lines(entries: list[tuple[str, str]], source_text: str) -> list[str]:
-    lines: list[str] = []
-    for en, ja in entries:
-        stem = re.escape(en).replace(r"\ ", r"\s+")
-        pat = rf"(?<!\w){stem}(?:s|es)?(?!\w)"
-        if en.endswith("y") and len(en) > 2:
-            pat = rf"(?<!\w)(?:{stem}|{re.escape(en[:-1])}ies)(?!\w)"
-        if re.search(pat, source_text, re.I):
-            lines.append(f"glossary={en} => {ja}")
-    return lines
+def _matched_glossary_pairs(
+    entries: list[tuple[str, str]], source_text: str, max_glossary_lines: int | None = MAX_GLOSSARY_LINES
+) -> list[dict[str, str]]:
+    """Matched terms: paper glossary wins over defaults, longest English first, variants merged."""
+    ordered = sorted(entries, key=lambda e: (getattr(e, "is_default", False), -len(e[0]), e[0].lower()))
+    seen: set[str] = set()
+    picked: list[tuple[str, str]] = []
+    for en, ja in ordered:
+        key = canonical_term(en)
+        if key in seen or is_generic_single_word(en) or not term_matches(en, source_text):
+            continue
+        seen.add(key)
+        picked.append((en, ja))
+    if max_glossary_lines is not None:
+        picked = picked[:max_glossary_lines]
+    picked.sort(key=lambda e: -len(e[0]))
+    return [{"source": en, "target": ja} for en, ja in picked]
+
+
+def _matched_glossary_lines(
+    entries: list[tuple[str, str]], source_text: str, max_glossary_lines: int | None = MAX_GLOSSARY_LINES
+) -> list[str]:
+    return [f"glossary={p['source']} => {p['target']}" for p in _matched_glossary_pairs(entries, source_text, max_glossary_lines)]
+
+
+def _digest_inputs(source_text, matched_glossary, context_text, typos, form, extra: dict) -> str:
+    rules = json.dumps(
+        [NORMALIZATION_VERSION, sorted((str(t["wrong"]), str(t["right"])) for t in typos)], ensure_ascii=False
+    )
+    payload = {
+        **extra,
+        "form": form,
+        "source_sha256": sha256_text(source_text),
+        "matched_glossary": matched_glossary,
+        "context_sha256": sha256_text(context_text.strip()),
+        "normalization_sha256": sha256_text(rules),
+    }
+    return sha256_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
+
+def compute_input_hash(source_text: str, matched_glossary: list[str], context_text: str, typos: list[dict],
+                       form: str = "") -> str:
+    """Content inputs only: switching engine or model must not retranslate finished text."""
+    return _digest_inputs(source_text, matched_glossary, context_text, typos, form,
+                          {"source_lang": "en", "target_lang": "ja"})
+
+
+def _cache_hit(meta: dict, input_hash: str, legacy_inputs: tuple | None) -> bool:
+    """Accept the content hash, or the older hash that also bound the model recorded in this meta."""
+    if meta.get("input_hash") == input_hash:
+        return True
+    if not legacy_inputs or not meta.get("model"):
+        return False
+    return meta.get("input_hash") == _digest_inputs(*legacy_inputs, {
+        "backend": "plamo", "backend_kind": meta.get("backend_kind"),
+        "model_identity": meta.get("model_identity"), "model": meta.get("model")})
+
+
+def _save_raw_snapshot(raw_path: Path, text: str) -> None:
+    """Keep the untouched model output; an older differing snapshot is preserved, never clobbered."""
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    if raw_path.is_file():
+        old = raw_path.read_text(encoding="utf-8-sig")
+        if old != text:
+            os.replace(raw_path, raw_path.with_name(f"{raw_path.name}.{sha256_text(old)[:10]}.bak"))
+    raw_path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def _front_abstract(root: Path) -> str:
+    """Pick the abstract paragraph out of `00-front*.txt` when there is no abstract section file."""
+    for front in sorted((root / "sections").glob("00-front*.txt")):
+        paras = _split_paragraphs(front.read_text(encoding="utf-8-sig"))
+
+        def _is_prose(p: str) -> bool:
+            words = re.findall(r"[A-Za-z][A-Za-z'\-]*", p)
+            return len(words) >= 20 and "@" not in p and sum(w[0].islower() for w in words) / len(words) >= 0.55
+
+        start = next((i for i, p in enumerate(paras) if re.match(r"(?i)a\s*b\s*s\s*t\s*r\s*a\s*c\s*t\b", p)), 0)
+        for p in paras[start:]:
+            if _is_prose(p):
+                return re.sub(r"(?i)^abstract\s*[.:—-]?\s*", "", p)[:1500]
+    return ""
 
 
 def _split_paragraphs(text: str) -> list[str]:
@@ -421,7 +590,8 @@ def _chunk_paragraphs(paragraphs: list[str], target_words: int = 900) -> list[li
     return chunks
 
 
-def _check_existing_protection(output_path: Path, meta_path: Path, input_hash: str, retranslate: bool) -> str | None:
+def _check_existing_protection(output_path: Path, meta_path: Path, input_hash: str, retranslate: bool,
+                               legacy_inputs: tuple | None = None) -> str | None:
     """Protect legacy/manual translations unless `retranslate=True` (fixes C1 & M5).
 
     Returns skip reason string if translation should be skipped, or None to proceed.
@@ -429,7 +599,7 @@ def _check_existing_protection(output_path: Path, meta_path: Path, input_hash: s
     """
     if not output_path.is_file():
         return None
-    current_text = output_path.read_text(encoding="utf-8")
+    current_text = output_path.read_text(encoding="utf-8-sig")
     if not current_text.strip():
         return None
 
@@ -442,7 +612,7 @@ def _check_existing_protection(output_path: Path, meta_path: Path, input_hash: s
         shutil.copy2(output_path, Path(str(output_path) + ".bak"))
         return None
 
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
     if meta.get("result") == "manual":
         if not retranslate:
             return "skip_manual"
@@ -459,9 +629,9 @@ def _check_existing_protection(output_path: Path, meta_path: Path, input_hash: s
         return None
 
     if not retranslate:
-        if meta.get("output_hash") and meta.get("output_hash") != _sha256(current_text):
+        if meta.get("output_hash") and meta.get("output_hash") != sha256_text(current_text):
             return "skip_edited"
-        if meta.get("input_hash") == input_hash:
+        if _cache_hit(meta, input_hash, legacy_inputs):
             return "skip_cached"
 
     shutil.copy2(output_path, Path(str(output_path) + ".bak"))
@@ -588,30 +758,23 @@ def translate_section_with_guard(
     form: str = "plain",
     target_words: int = 900,
     retranslate: bool = False,
+    source_typos: list[dict] | None = None,
 ) -> dict:
-    source_text = source_path.read_text(encoding="utf-8")
-    matched_glossary = _matched_glossary_lines(glossary_entries, source_text)
+    source_text = source_path.read_text(encoding="utf-8-sig")
+    typos = source_typos or []
+    send_text, typo_count = apply_source_typos(source_text, typos)
+    matched_glossary = _matched_glossary_lines(glossary_entries, send_text, max_glossary_lines=None)
 
-    hash_payload = json.dumps(
-        {
-            "backend": "plamo",
-            "model": server.model_id,
-            "form": form,
-            "source_sha256": _sha256(source_text),
-            "matched_glossary": matched_glossary,
-            "context_sha256": _sha256(context_text.strip()),
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-    )
-    input_hash = _sha256(hash_payload)
+    input_hash = compute_input_hash(source_text, matched_glossary, context_text, typos, form)
     meta_path = Path(str(output_path) + ".meta.json")
 
-    skip_status = _check_existing_protection(output_path, meta_path, input_hash, retranslate)
+    skip_status = _check_existing_protection(output_path, meta_path, input_hash, retranslate,
+                                             (source_text, matched_glossary, context_text, typos, form))
     if skip_status:
         return {"stem": source_path.stem, "status": skip_status}
 
-    src_paras = _split_paragraphs(source_text)
+    server.calls.clear()
+    src_paras = _split_paragraphs(send_text)
     sub_chunks = _chunk_paragraphs(src_paras, target_words=target_words)
     ja_chunks: list[str] = []
     t0 = time.time()
@@ -650,7 +813,7 @@ def translate_section_with_guard(
                 )
                 if not ok_p:
                     rejected = Path(str(output_path) + ".rejected")
-                    rejected.write_text(p_ja_clean + "\n", encoding="utf-8")
+                    rejected.write_text(p_ja_clean + "\n", encoding="utf-8", newline="\n")
                     raise RuntimeError(
                         f"{source_path.stem} subchunk {idx}: placeholder mismatch "
                         f"(EN={Counter(PLACEHOLDER_RE.findall(single_p))} vs JA={Counter(PLACEHOLDER_RE.findall(p_ja_clean))})"
@@ -667,14 +830,14 @@ def translate_section_with_guard(
         raise RuntimeError(f"{source_path.stem}: placeholder count mismatch after assembly")
 
     # Numeric literal sanity check (warn in meta if minor, fail if catastrophic)
-    en_nums = Counter(NUMBER_RE.findall(PLACEHOLDER_RE.sub("", source_text)))
-    ja_nums = Counter(NUMBER_RE.findall(PLACEHOLDER_RE.sub("", final_ja)))
+    en_nums = Counter(NUMBER_RE.findall(strip_digit_commas(PLACEHOLDER_RE.sub("", source_text))))
+    ja_nums = Counter(NUMBER_RE.findall(strip_digit_commas(PLACEHOLDER_RE.sub("", final_ja))))
     missing_nums = dict(en_nums - ja_nums)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = output_path.with_name(f".{output_path.name}.tmp")
-    tmp_out.write_text(final_ja, encoding="utf-8")
-    os.replace(tmp_out, output_path)
+    raw_dir = output_path.parent.parent / "raw"
+    _save_raw_snapshot(raw_dir / f"{output_path.name.removesuffix('.ja.txt')}.raw.ja.txt", final_ja)
+    atomic_write_text(output_path, final_ja)
 
     elapsed = round(time.time() - t0, 2)
     meta = {
@@ -684,15 +847,17 @@ def translate_section_with_guard(
         "model": server.model_id,
         "effort": "",
         "input_hash": input_hash,
-        "source_hash": _sha256(source_text),
-        "output_hash": _sha256(final_ja),
+        "source_hash": sha256_text(source_text),
+        "output_hash": sha256_text(final_ja),
         "sub_chunks": len(sub_chunks),
         "missing_numeric_literals": missing_nums,
         "elapsed_sec": elapsed,
+        "backend_kind": server.backend_kind,
+        "model_identity": server.identity,
+        "source_typo_replacements": typo_count,
+        "usage": _summarize_calls(server.calls),
     }
-    tmp_meta = meta_path.with_name(f".{meta_path.name}.tmp")
-    tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp_meta, meta_path)
+    atomic_write_json(meta_path, meta)
 
     return {
         "stem": source_path.stem,
@@ -703,28 +868,9 @@ def translate_section_with_guard(
     }
 
 
-def _is_math_dollar_span(match: re.Match) -> bool:
-    inner = match.group(0)[1:-1]
-    if not inner or inner[0] in "/0123456789":
-        # Currency expressions like "$/trip", "$10", "$/h ... $" are prose, not LaTeX math
-        if not re.search(r"\\|[=<>^_±×÷−]", inner):
-            return False
-        if inner.startswith("/"):
-            return False
-    return True
-
-
-def _extract_cell_math_spans(text: str) -> list[str]:
-    return [m.group(0) for m in INLINE_DOLLAR_RE.finditer(text) if _is_math_dollar_span(m)]
-
-
-def _strip_cell_math_spans(text: str) -> str:
-    return INLINE_DOLLAR_RE.sub(lambda m: "" if _is_math_dollar_span(m) else m.group(0), text)
-
-
 def _cell_needs_translation(cell: str) -> bool:
     stripped = PLACEHOLDER_RE.sub("", cell)
-    stripped = _strip_cell_math_spans(stripped).strip()
+    stripped = strip_cell_math_spans(stripped).strip()
     if not stripped:
         return False
     if PURE_NON_PROSE_CELL.fullmatch(stripped):
@@ -732,6 +878,29 @@ def _cell_needs_translation(cell: str) -> bool:
     if re.fullmatch(r"[\$€£¥]?/?(?:h|hr|min|sec|s|km|m|veh|pax)(?:/(?:h|hr|min|sec|s|km|m|veh|pax))?", stripped, re.I):
         return False
     return bool(re.search(r"[A-Za-z]{2,}", stripped))
+
+
+def _translate_math_cell_fallback(server, raw: str, spans: list[str], glossary_entries, ctx: str) -> str:
+    """PLaMo dropped a masked formula: retry unmasked, then translate only the prose between formulas."""
+    want = Counter(spans)
+    cand, _ = server.translate_raw(raw, glossary_lines=_matched_glossary_lines(glossary_entries, raw),
+                                   context_text=ctx, form="plain")
+    cand = cand.replace("\t", " ").replace("\n", " ").strip().rstrip("。")
+    if Counter(extract_cell_math_spans(cand)) == want:
+        return cand
+    pieces, pos = [], 0
+    matches = list(cell_math_matches(raw))
+    for m in [*matches, None]:
+        text = raw[pos: m.start() if m else len(raw)]
+        if re.search(r"[A-Za-z]{2,}", text):
+            ja, _ = server.translate_raw(text.strip(), glossary_lines=_matched_glossary_lines(glossary_entries, text),
+                                         context_text=ctx, form="plain")
+            text = ja.replace("\t", " ").replace("\n", " ").replace("$", "").strip().rstrip("。")
+        pieces.append(text)
+        if m:
+            pieces.append(m.group(0))
+            pos = m.end()
+    return " ".join(p.strip() for p in pieces if p.strip())
 
 
 def translate_tsv_table(
@@ -742,24 +911,18 @@ def translate_tsv_table(
     exact_glossary: dict[str, str],
     table_context: str = "",
     retranslate: bool = False,
+    source_typos: list[dict] | None = None,
 ) -> dict:
-    en_raw_text = en_tsv_path.read_text(encoding="utf-8")
-    matched_gloss = _matched_glossary_lines(glossary_entries, en_raw_text)
-    input_hash = _sha256(
-        json.dumps(
-            {
-                "backend": "plamo",
-                "model": server.model_id,
-                "source_sha256": _sha256(en_raw_text),
-                "matched_glossary": matched_gloss,
-                "context_sha256": _sha256(table_context.strip()),
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-        )
+    en_raw_text = en_tsv_path.read_text(encoding="utf-8-sig")
+    typos = source_typos or []
+    typo_count = 0
+    matched_gloss = _matched_glossary_lines(
+        glossary_entries, apply_source_typos(en_raw_text, typos)[0], max_glossary_lines=None
     )
+    input_hash = compute_input_hash(en_raw_text, matched_gloss, table_context, typos)
     meta_path = Path(str(ja_tsv_path) + ".meta.json")
-    skip_status = _check_existing_protection(ja_tsv_path, meta_path, input_hash, retranslate)
+    skip_status = _check_existing_protection(ja_tsv_path, meta_path, input_hash, retranslate,
+                                             (en_raw_text, matched_gloss, table_context, typos, ""))
     if skip_status:
         return {"table": en_tsv_path.name, "status": skip_status}
 
@@ -772,6 +935,7 @@ def translate_tsv_table(
     cell_cache: dict[str, str] = {}
     ja_rows: list[list[str]] = []
     translated_cells = 0
+    numeric_warnings: dict[str, dict] = {}
 
     COMMON_HEADERS = {
         "parameter": "パラメータ",
@@ -790,6 +954,7 @@ def translate_tsv_table(
         "variables": "変数",
     }
 
+    server.calls.clear()
     for r_idx, row in enumerate(en_rows, 1):
         out_row: list[str] = []
         for c_idx, cell in enumerate(row, 1):
@@ -814,14 +979,13 @@ def translate_tsv_table(
 
                 def _mask_math(m: re.Match) -> str:
                     nonlocal m_idx
-                    if not _is_math_dollar_span(m):
-                        return m.group(0)
                     m_idx += 1
                     tok = f"{c_pref}_{m_idx:02d}"
                     math_occ.append((tok, m.group(0)))
                     return tok
 
-                masked_raw = INLINE_DOLLAR_RE.sub(_mask_math, raw)
+                masked_raw, n_typos = apply_source_typos(sub_cell_math_spans(raw, _mask_math), typos)
+                typo_count += n_typos
                 g_lines = _matched_glossary_lines(glossary_entries, masked_raw) + [
                     f"glossary={tok} => {tok}" for tok, _ in math_occ
                 ]
@@ -830,23 +994,22 @@ def translate_tsv_table(
                 if raw.endswith(".") and not cand.endswith(("。", ".")):
                     cand += "。"
                 if math_occ:
-                    if not all(cand.count(tok) == 1 for tok, _ in math_occ):
-                        raise RuntimeError(
-                            f"{en_tsv_path.name} r{r_idx}c{c_idx}: inline math token dropped in cell translation "
-                            f"(EN={raw!r} -> JA={cand!r})"
-                        )
-                    for tok, orig_m in math_occ:
-                        cand = cand.replace(tok, orig_m, 1)
+                    if all(cand.count(tok) == 1 for tok, _ in math_occ):
+                        for tok, orig_m in math_occ:
+                            cand = cand.replace(tok, orig_m, 1)
+                    else:
+                        cand = _translate_math_cell_fallback(server, raw, [m for _, m in math_occ], glossary_entries, ctx)
                 cell_cache[raw] = cand
                 translated_cells += 1
 
-            en_prose_only = _strip_cell_math_spans(PLACEHOLDER_RE.sub("", raw))
-            ja_prose_only = _strip_cell_math_spans(PLACEHOLDER_RE.sub("", cand))
-            missing_nums = Counter(NUMBER_RE.findall(en_prose_only)) - Counter(NUMBER_RE.findall(ja_prose_only))
+            en_prose_only = strip_cell_math_spans(PLACEHOLDER_RE.sub("", raw))
+            ja_prose_only = strip_cell_math_spans(PLACEHOLDER_RE.sub("", cand))
+            missing_nums = Counter(NUMBER_RE.findall(strip_digit_commas(en_prose_only))) - Counter(NUMBER_RE.findall(strip_digit_commas(ja_prose_only)))
+            if missing_nums:  # e.g. "$60–100,000" expanded to "60,000～100,000": report, do not abort (as in body text)
+                numeric_warnings[f"r{r_idx}c{c_idx}"] = dict(missing_nums)
             if (
-                missing_nums
-                or Counter(PLACEHOLDER_RE.findall(raw)) != Counter(PLACEHOLDER_RE.findall(cand))
-                or Counter(_extract_cell_math_spans(raw)) != Counter(_extract_cell_math_spans(cand))
+                Counter(PLACEHOLDER_RE.findall(raw)) != Counter(PLACEHOLDER_RE.findall(cand))
+                or Counter(extract_cell_math_spans(raw)) != Counter(extract_cell_math_spans(cand))
             ):
                 raise RuntimeError(
                     f"{en_tsv_path.name} r{r_idx}c{c_idx}: cell token/math mismatch (EN={raw!r} -> JA={cand!r})"
@@ -860,9 +1023,8 @@ def translate_tsv_table(
     writer.writerows(ja_rows)
     final_tsv = buf.getvalue()
 
-    tmp_tsv = ja_tsv_path.with_name(f".{ja_tsv_path.name}.tmp")
-    tmp_tsv.write_text(final_tsv, encoding="utf-8")
-    os.replace(tmp_tsv, ja_tsv_path)
+    _save_raw_snapshot(ja_tsv_path.parent / "raw" / ja_tsv_path.name, final_tsv)
+    atomic_write_text(ja_tsv_path, final_tsv)
 
     meta = {
         "version": 2,
@@ -870,15 +1032,51 @@ def translate_tsv_table(
         "backend": "plamo",
         "model": server.model_id,
         "input_hash": input_hash,
-        "source_hash": _sha256(en_raw_text),
-        "output_hash": _sha256(final_tsv),
+        "source_hash": sha256_text(en_raw_text),
+        "output_hash": sha256_text(final_tsv),
         "translated_cells": translated_cells,
+        "missing_numeric_literals": numeric_warnings,
+        "backend_kind": server.backend_kind,
+        "model_identity": server.identity,
+        "source_typo_replacements": typo_count,
+        "usage": _summarize_calls(server.calls),
     }
-    tmp_meta = meta_path.with_name(f".{meta_path.name}.tmp")
-    tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp_meta, meta_path)
+    atomic_write_json(meta_path, meta)
 
     return {"table": en_tsv_path.name, "status": "translated", "translated_cells": translated_cells}
+
+
+def _run_ordered(tasks: list, workers: int) -> list:
+    """Run tasks and return results in task order; in parallel mode the first failure *in task order* is raised."""
+    if workers <= 1 or len(tasks) <= 1:
+        return [task() for task in tasks]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(task) for task in tasks]
+        try:
+            wait(futures)
+        except BaseException:
+            for fut in futures:
+                fut.cancel()
+            raise
+    return [fut.result() for fut in futures]
+
+
+def _translate_hub_title(server, root: Path) -> None:
+    """Give a TeX-ingested paper a Japanese title (keeps the original in `hub.title_en`)."""
+    path = root / "meta/page_map.json"
+    if not path.is_file():
+        return
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    hub = data.get("hub") or {}
+    title = str(hub.get("title") or "").strip()
+    if not title or hub.get("title_en") or re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", title) or " " not in title:
+        return
+    ja, _ = server.translate_raw(title, form="plain")
+    ja = ja.strip().rstrip("。．.")
+    if ja and "\n" not in ja and re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", ja):
+        hub.update(title=ja, title_en=title)
+        data["hub"] = hub
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 def translate_paper(
@@ -886,28 +1084,39 @@ def translate_paper(
     prefer_size: str = "8b",
     target_words: int = 900,
     retranslate: bool = False,
-    backend: str = "auto",
+    backend: str | None = None,
+    gguf: Path | None = None,
+    api_model: str | None = None,
+    jobs: int | None = None,
 ) -> dict:
+    """`jobs` parallelizes files on the official API only (default 4 there, 1 for the local server)."""
+    if jobs is not None and jobs < 1:
+        raise ValueError("--jobs must be >= 1")
     root = paper_root.resolve()
     page_map_path = root / "meta/page_map.json"
     verbatim: set[str] = set()
     context_parts: list[str] = []
     if page_map_path.is_file():
-        pm = json.loads(page_map_path.read_text(encoding="utf-8"))
+        pm = json.loads(page_map_path.read_text(encoding="utf-8-sig"))
         verbatim = set(pm.get("verbatim_parts", []))
         hub_cit = pm.get("hub", {}).get("citation", "")
         if hub_cit:
             context_parts.append(hub_cit)
 
+    abstract = ""
     for abs_cand in sorted((root / "sections").glob("*abstract*.txt")):
-        txt = abs_cand.read_text(encoding="utf-8").strip()
-        if txt:
-            context_parts.append(txt[:1500])
+        abstract = abs_cand.read_text(encoding="utf-8-sig").strip()[:1500]
+        if abstract:
             break
+    abstract = abstract or _front_abstract(root)
+    if abstract:
+        context_parts.append(abstract)
     context_text = "\n\n".join(context_parts)
 
     glossary_path = root / "rebuild/glossary.json"
     glossary_entries, exact_glossary = _load_glossary_entries(glossary_path if glossary_path.is_file() else None)
+    _, source_typos = load_glossary_data(glossary_path)
+    context_text = apply_source_typos(context_text, source_typos)[0]
 
     sources = sorted((root / "sections").glob("*.txt"))
     if not sources:
@@ -923,55 +1132,30 @@ def translate_paper(
                 continue
             out = dest_dir / f"{src.stem}.ja.txt"
             meta_p = Path(str(out) + ".meta.json")
-            if out.is_file() and out.read_text(encoding="utf-8").strip():
+            if out.is_file() and out.read_text(encoding="utf-8-sig").strip():
                 if not meta_p.is_file():
                     raise RuntimeError(
                         f"Refusing to overwrite existing translation without v2 metadata: {out}. "
                         "Pass --retranslate to back up and retranslate."
                     )
-                m = json.loads(meta_p.read_text(encoding="utf-8"))
+                m = json.loads(meta_p.read_text(encoding="utf-8-sig"))
                 if m.get("result") != "manual" and m.get("version") != 2:
                     raise RuntimeError(
                         f"Refusing to overwrite audited v1 translation: {out} (backend={m.get('backend')}). "
                         "Pass --retranslate to back up and retranslate with PLaMo."
                     )
 
-    section_reports = []
-    table_reports = []
+    with make_backend(backend, prefer_size=prefer_size, gguf=gguf, api_model=api_model) as server:
+        is_api = server.backend_kind == "official_api"
+        workers = (jobs or 4) if is_api else 1
+        section_tasks: list = []
+        table_tasks: list = []
 
-    if backend == "api":
-        ctx_mgr = PlamoApiClient()
-    elif backend == "local":
-        ctx_mgr = PlamoServerManager(ctx_size=16384, prefer_size=prefer_size)
-    else:
-        # auto: prefer local PLaMo if server+GGUF or running endpoint is available, else official API if PLAMO_API_KEY is set
-        has_local = False
-        try:
-            existing_base = os.environ.get("PLAMO_API_BASE", "http://127.0.0.1:1234")
-            if _server_has_matching_plamo(existing_base, prefer_size):
-                has_local = True
-            else:
-                discover_llama_server()
-                discover_plamo_gguf(prefer_size)
-                has_local = True
-        except Exception:
-            has_local = False
-        if has_local:
-            ctx_mgr = PlamoServerManager(ctx_size=16384, prefer_size=prefer_size)
-        elif os.environ.get("PLAMO_API_KEY", "").strip():
-            ctx_mgr = PlamoApiClient()
-        else:
-            raise RuntimeError(
-                "No PLaMo backend found (neither local llama-server + PLaMo GGUF nor PLAMO_API_KEY). "
-                "Run `doctor` for setup guidance, install PLaMo 3 Translate, or translate directly with your AI agent and register via `adopt`."
-            )
-
-    with ctx_mgr as server:
         for src in sources:
             out = dest_dir / f"{src.stem}.ja.txt"
             if is_reference_stem(src.stem, verbatim):
-                raw = src.read_text(encoding="utf-8")
-                out.write_text(raw, encoding="utf-8")
+                raw = src.read_text(encoding="utf-8-sig")
+                out.write_text(raw, encoding="utf-8", newline="\n")
                 meta_p = Path(str(out) + ".meta.json")
                 meta_p.write_text(
                     json.dumps(
@@ -980,19 +1164,20 @@ def translate_paper(
                             "result": "manual",
                             "reason": "verbatim",
                             "backend": "verbatim",
-                            "source_hash": _sha256(raw),
-                            "output_hash": _sha256(raw),
+                            "source_hash": sha256_text(raw),
+                            "output_hash": sha256_text(raw),
                         },
                         ensure_ascii=False,
                         indent=2,
                     )
                     + "\n",
                     encoding="utf-8",
-                )
-                section_reports.append({"stem": src.stem, "status": "verbatim"})
+                newline="\n")
+                section_tasks.append(functools.partial(dict, stem=src.stem, status="verbatim"))
                 continue
 
-            rep = translate_section_with_guard(
+            section_tasks.append(functools.partial(
+                translate_section_with_guard,
                 server=server,
                 source_path=src,
                 output_path=out,
@@ -1000,21 +1185,26 @@ def translate_paper(
                 context_text=context_text,
                 target_words=target_words,
                 retranslate=retranslate,
-            )
-            section_reports.append(rep)
+                source_typos=source_typos,
+            ))
 
-        for en_tsv in sorted((root / "rebuild/tables").glob("table-*.tsv")):
-            ja_tsv = root / "rebuild/tables-ja" / en_tsv.name
-            trep = translate_tsv_table(
+        for en_tsv in list_table_tsvs(root / "rebuild/tables"):
+            table_tasks.append(functools.partial(
+                translate_tsv_table,
                 server=server,
                 en_tsv_path=en_tsv,
-                ja_tsv_path=ja_tsv,
+                ja_tsv_path=root / "rebuild/tables-ja" / en_tsv.name,
                 glossary_entries=glossary_entries,
                 exact_glossary=exact_glossary,
                 table_context=context_text[:500],
                 retranslate=retranslate,
-            )
-            table_reports.append(trep)
+                source_typos=source_typos,
+            ))
+
+        reports = _run_ordered(section_tasks + table_tasks, workers)
+        _translate_hub_title(server, root)
+        section_reports = reports[: len(section_tasks)]
+        table_reports = reports[len(section_tasks) :]
 
     return {"sections": section_reports, "tables": table_reports}
 
@@ -1022,11 +1212,26 @@ def translate_paper(
 if __name__ == "__main__":
     import argparse
 
+    configure_utf8_stdio()
+
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("paper", type=Path)
     ap.add_argument("--size", default="8b", choices=("8b", "2b"))
     ap.add_argument("--chunk-words", type=int, default=900)
     ap.add_argument("--retranslate", action="store_true", help="Back up and retranslate existing translations")
+    ap.add_argument("--backend", choices=("auto", "local", "api"), default=None, help="default: $PLAMO_BACKEND or local")
+    ap.add_argument("--gguf", type=Path, default=None, help="load exactly this GGUF (local backend)")
+    ap.add_argument("--api-model", default=None)
+    ap.add_argument("--jobs", type=int, default=None, help="parallel files (official API only; default 4)")
     ns = ap.parse_args()
-    result = translate_paper(ns.paper, prefer_size=ns.size, target_words=ns.chunk_words, retranslate=ns.retranslate)
+    result = translate_paper(
+        ns.paper,
+        prefer_size=ns.size,
+        target_words=ns.chunk_words,
+        retranslate=ns.retranslate,
+        backend=ns.backend,
+        gguf=ns.gguf,
+        api_model=ns.api_model,
+        jobs=ns.jobs,
+    )
     print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -27,7 +27,10 @@ import re
 import shutil
 import subprocess
 
-from paper_ir import EQ_RE, IM_RE, Block, PaperDocument, TableData
+import platform_config
+from common import unsafe_tex
+from paper_ir import (EQ_RE, IM_RE, Block, PaperDocument, TableData, abbreviation_entries, strip_abstract_label,
+                      strip_theorem_label, unwrap_outer_multirow)
 
 
 LATEX_SPECIAL = {
@@ -126,10 +129,37 @@ CONTINUATION_AFTER_EQ_RE = re.compile(
 )
 TRAILING_QED_RE = re.compile(r"(?:\s*(?:□|■|\$\\square\$|\$\\mdlgwhtsquare\$|\\square|\\qed))+\s*$")
 THEOREM_HEAD_RE = re.compile(
-    r"^((?:定理|命題|補題|系|仮定|定義|注釈|備考|例)\s*[0-9A-Za-z.．-]*)\s*[.．:：　]+\s*(.+)$",
+    r"^((?:定理|命題|補題|系|仮定|定義|注釈|備考|例)\s*(?:[0-9A-Za-z]+(?:[.．-][0-9A-Za-z]+)*)?)"
+    r"(?![A-Za-z0-9]|[.．]\d)\s*(?:[.．:：](?!\d)|[　]+)\s*(.+)$",
     re.S,
 )
 TRAILING_MATH_SPACE_RE = re.compile(r"(?:\\(?:quad|qquad|,|;|:|!|\s)|\s)+$")
+_DISPLAY_IM_ENV_RE = re.compile(
+    r"\\begin\{(?:aligned|gathered|cases|dcases|matrix|pmatrix|bmatrix|vmatrix|Vmatrix|Bmatrix|array)\}"
+)
+
+
+def _extract_unnum_display_im(text: str, doc: PaperDocument) -> str | None:
+    """Return stripped LaTeX body if `text` is a standalone `⟦IM:key⟧` representing a display equation."""
+    m = IM_RE.fullmatch(text.strip())
+    if not m:
+        return None
+    body = (doc.inline_math.get(m.group(1)) or "").strip()
+    if not body:
+        return None
+    if body.startswith(r"\displaystyle") or "\n" in body or _DISPLAY_IM_ENV_RE.search(body):
+        return re.sub(r"^\\displaystyle(?![A-Za-z])\s*", "", body).strip()
+    return None
+
+
+def _render_display_eq_tex(raw_eq: str, eq_num: str, row_tags: list[str] | None = None) -> str:
+    norm_raw = _normalize_math_for_unicode_math(raw_eq)
+    if row_tags and any(row_tags):
+        unwrapped = unwrap_outer_multirow(norm_raw)
+        if unwrapped is not None and len(unwrapped[1]) == len(row_tags):
+            return _format_display_equation(norm_raw, eq_num, row_tags=row_tags)
+    norm_eq = _structural_break_equation(norm_raw)
+    return _format_display_equation(norm_eq, eq_num)
 
 
 @dataclass
@@ -145,34 +175,7 @@ class CompileReport:
 
 
 def find_lualatex() -> Path | None:
-    env_bin = os.environ.get("LUALATEX_BIN", "").strip()
-    if env_bin and Path(env_bin).is_file():
-        return Path(env_bin)
-    exe = "lualatex.exe" if os.name == "nt" else "lualatex"
-    candidates: list[Path] = []
-    if os.name == "nt":
-        for env_k in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
-            base = os.environ.get(env_k, "").strip()
-            if base:
-                candidates.extend([
-                    Path(base) / "TinyTeX/bin/windows" / exe,
-                    Path(base) / "TinyTeX/bin/win32" / exe,
-                    Path(base) / ".TinyTeX/bin/windows" / exe,
-                ])
-        candidates.append(Path("C:/TinyTeX/bin/windows") / exe)
-    else:
-        candidates.extend([
-            Path.home() / "Library/TinyTeX/bin/universal-darwin/lualatex",
-            Path.home() / "Library/TinyTeX/bin/arm64-darwin/lualatex",
-            Path.home() / ".TinyTeX/bin/x86_64-linux/lualatex",
-            Path.home() / ".TinyTeX/bin/aarch64-linux/lualatex",
-            Path("/Library/TeX/texbin/lualatex"),
-        ])
-    for c in candidates:
-        if c.is_file():
-            return c
-    which = shutil.which(exe) or shutil.which("lualatex")
-    return Path(which) if which else None
+    return platform_config.resolve_lualatex_bin()
 
 
 def maybe_transpose_wide_table(rows: list[list[str]], textwidth_mm: float = 136.9) -> tuple[list[list[str]], bool]:
@@ -226,16 +229,41 @@ def escape_latex_prose(text: str, western_quotes: bool = False, punctuation: str
     for m in MD_LINK_RE.finditer(normalized):
         out_parts.append(_escape_segment(normalized[last:m.start()], punctuation=punct_mode))
         lbl = _escape_segment(m.group(1), punctuation=punct_mode)
-        url = m.group(2).replace("%", r"\%").replace("#", r"\#")
+        url = (
+            m.group(2)
+            .replace("\\", "%5C")
+            .replace("{", "%7B")
+            .replace("}", "%7D")
+            .replace("%", r"\%")
+            .replace("#", r"\#")
+        )
         out_parts.append(rf"\href{{{url}}}{{{lbl}}}")
         last = m.end()
     out_parts.append(_escape_segment(normalized[last:], punctuation=punct_mode))
     return "".join(out_parts)
 
 
+_STACKED_MATH_ENV_RE = re.compile(
+    r"\\begin\{(cases|dcases\*?|aligned|gathered|array|[pbvBV]?matrix)\}(?:\[[^\]]*\])?(.*?)\\end\{\1\}",
+    re.S,
+)
+
+
 def _visual_math_len(s: str) -> int:
     """Approximate visual glyph width of a LaTeX math fragment to trigger structural line breaks."""
-    compact = re.sub(r"\\(?:left|right|displaystyle|textstyle|quad|qquad|,|;|!)\b", " ", s)
+    from paper_ir import _split_top_level_rows
+
+    def _collapse_stacked(m: re.Match) -> str:
+        rows = _split_top_level_rows(m.group(2).strip())
+        w = max((_visual_math_len(r) for r in rows), default=0)
+        return "X" * w
+
+    prev = None
+    cur = s
+    while cur != prev and r"\begin{" in cur:
+        prev = cur
+        cur = _STACKED_MATH_ENV_RE.sub(_collapse_stacked, cur)
+    compact = re.sub(r"\\(?:left|right|displaystyle|textstyle|quad|qquad|,|;|!)\b", " ", cur)
     compact = re.sub(r"\\[A-Za-z]+", "X", compact)
     compact = re.sub(r"[{}^_\s]", "", compact)
     return len(compact)
@@ -528,6 +556,20 @@ def inject_latex_text(
     in_heading: bool = False,
     punctuation: str = "academic",
 ) -> str:
+    if allow_display and not in_heading and "⟦IM:" in text:
+        lines_in = text.splitlines()
+        if any(_extract_unnum_display_im(ln, doc) is not None for ln in lines_in):
+            rendered_lines: list[str] = []
+            for ln in lines_in:
+                disp_body = _extract_unnum_display_im(ln, doc)
+                if disp_body is not None:
+                    rendered_lines.append(_render_display_eq_tex(disp_body, "unnum_"))
+                else:
+                    rendered_lines.append(
+                        inject_latex_text(ln, doc, allow_display=True, in_heading=False, punctuation=punctuation)
+                    )
+            return "\n".join(rendered_lines)
+
     parts = TOKEN_SPLIT_RE.split(text)
     out: list[str] = []
     for piece in parts:
@@ -540,8 +582,7 @@ def inject_latex_text(
             if not body:
                 out.append(piece)
             elif allow_display and not in_heading:
-                norm = _structural_break_equation(_normalize_math_for_unicode_math(body))
-                out.append(_format_display_equation(norm, num))
+                out.append(_render_display_eq_tex(body, num, doc.equation_row_tags.get(num)))
             else:
                 norm = _normalize_math_for_unicode_math(body).replace("\n", " ")
                 math_tex = f"${norm}\\;({escape_latex_prose(num, punctuation='ja')})$"
@@ -571,7 +612,45 @@ def inject_latex_text(
     return "".join(out)
 
 
-def _format_display_equation(norm_body: str, eq_num: str) -> str:
+def _align_row_visual_len(row: str) -> int:
+    base = _visual_math_len(row)
+    extra = (
+        4 * len(re.findall(r"\\begin\{d?cases\*?\}", row))
+        + 4 * row.count("&&")
+        + 2 * len(re.findall(r"\\quad(?![A-Za-z])", row))
+        + 4 * len(re.findall(r"\\qquad(?![A-Za-z])", row))
+    )
+    return base + extra
+
+
+def _format_display_equation(norm_body: str, eq_num: str, row_tags: list[str] | None = None) -> str:
+    if row_tags and any(row_tags):
+        unwrapped = unwrap_outer_multirow(norm_body)
+        if unwrapped is not None and len(unwrapped[1]) == len(row_tags):
+            inner_env, rows = unwrapped
+            outer_env = "gather" if inner_env == "gathered" else "align"
+            max_v = max((_align_row_visual_len(r) for r in rows), default=0)
+            if max_v <= 84:
+                tagged_rows = [
+                    f"{row} \\tag{{{escape_latex_prose(tag, punctuation='ja')}}}" if tag else f"{row} \\notag"
+                    for row, tag in zip(rows, row_tags)
+                ]
+                env_tex = f"\\begin{{{outer_env}}}\n" + " \\\\\n".join(tagged_rows) + f"\n\\end{{{outer_env}}}"
+                if max_v > 80:
+                    return "{\\footnotesize\n" + env_tex + "\n}"
+                return "{\\small\n" + env_tex + "\n}" if max_v > 66 else env_tex
+            tagged_rows = [
+                f"{row} \\qquad \\text{{({escape_latex_prose(tag, punctuation='ja')})}}" if tag else row
+                for row, tag in zip(rows, row_tags)
+            ]
+            inner_tex = f"\\begin{{{inner_env}}}\n" + " \\\\\n".join(tagged_rows) + f"\n\\end{{{inner_env}}}"
+            return (
+                "\\begin{equation*}\n"
+                "\\begin{adjustbox}{max width=0.96\\linewidth}\n"
+                "$\\displaystyle " + inner_tex + "$\n"
+                "\\end{adjustbox}\n"
+                "\\end{equation*}"
+            )
     if eq_num.startswith("unnum_"):
         return (
             "\\begin{equation*}\n"
@@ -588,6 +667,11 @@ def _format_display_equation(norm_body: str, eq_num: str) -> str:
         "\\end{adjustbox}\n"
         "\\end{equation}"
     )
+
+
+def _bold_cell(cell: str) -> str:
+    """Markdown `**bold**` left in a (already escaped) table cell -> \\textbf{}."""
+    return re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", lambda m: "\\textbf{" + m.group(1) + "}", cell)
 
 
 def _render_latex_table(table: TableData, doc: PaperDocument, two_column: bool, punctuation: str = "academic") -> str:
@@ -620,7 +704,12 @@ def _render_latex_table(table: TableData, doc: PaperDocument, two_column: bool, 
 
     if use_tabularx:
         if ncol <= 4:
-            x_spec = "l" + "X" * (ncol - 1) if ncol == 2 else ("l" * (ncol - 1) + "X")
+            if ncol == 2:
+                x_spec = "lX"
+            else:  # give every long column a wrapping X so one column is never squeezed to a few characters
+                wide = [max((len(r[i]) for r in rows if i < len(r)), default=0) > 24 for i in range(ncol)]
+                wide[-1] = wide[-1] or not any(wide)
+                x_spec = "".join(r">{\raggedright\arraybackslash}X" if w else "l" for w in wide)
         else:
             x_spec = r">{\raggedright\arraybackslash}X" + r">{\centering\arraybackslash}X" * (ncol - 1)
         lines.append(f"\\begin{{tabularx}}{{\\linewidth}}{{{x_spec}}}")
@@ -631,7 +720,7 @@ def _render_latex_table(table: TableData, doc: PaperDocument, two_column: bool, 
     lines.append("\\toprule")
     for r_idx, row in enumerate(rows):
         padded = list(row) + [""] * (ncol - len(row))
-        cells = [inject_latex_text(c.strip(), doc, allow_display=False, punctuation=punctuation).replace("\n", " ") for c in padded]
+        cells = [_bold_cell(inject_latex_text(c.strip(), doc, allow_display=False, punctuation=punctuation).replace("\n", " ")) for c in padded]
         lines.append(" & ".join(cells) + r" \\")
         if r_idx == 0:
             lines.append("\\midrule")
@@ -662,13 +751,25 @@ def validate_rendered_latex(tex_source: str, doc: PaperDocument) -> list[str]:
     leaked = re.findall(r"⟦[^⟧\n]{1,40}⟧", non_ref_part)
     if leaked:
         problems.append(f"unresolved placeholders in LaTeX: {leaked[:10]}")
+    if hit := unsafe_tex(tex_source):
+        problems.append(f"unsafe TeX primitive in rendered output: {hit}")
     return problems
 
 
-def _is_continuation_after_eq(next_blk: Block | None) -> bool:
+def _is_continuation_after_eq(next_blk: Block | None, doc: PaperDocument | None = None) -> bool:
     if next_blk is None or next_blk.kind != "paragraph":
         return False
+    if doc is not None and _extract_unnum_display_im(next_blk.text, doc) is not None:
+        return False
     return CONTINUATION_AFTER_EQ_RE.match(next_blk.text.strip()) is not None
+
+
+def _is_display_eq_block(blk: Block | None, doc: PaperDocument) -> bool:
+    if blk is None:
+        return False
+    if blk.kind == "display_eq":
+        return True
+    return blk.kind == "paragraph" and _extract_unnum_display_im(blk.text, doc) is not None
 
 
 def _introduces_display_eq(prev_blk: Block | None) -> bool:
@@ -703,6 +804,8 @@ def render_latex_document(
 \usepackage{{unicode-math}}
 \setmainfont{{TeX Gyre Termes}}
 \setmathfont{{TeX Gyre Termes Math}}
+% No OpenType math font here has U+03DD: take digamma from the AMS msbm font.
+\AtBeginDocument{{\renewcommand{{\digamma}}{{\mathord{{\text{{\usefont{{U}}{{msb}}{{m}}{{n}}\symbol{{"7A}}}}}}}}}}
 \usepackage[haranoaji,deluxe,match]{{luatexja-preset}}
 \ltjsetparameter{{jacharrange={{-2}}}}
 \usepackage{{booktabs}}
@@ -751,6 +854,9 @@ def render_latex_document(
     authors_str = escape_latex_prose(doc.authors + (f" ({doc.year})" if doc.year else ""), western_quotes=True) if doc.authors else ""
     citation_str = escape_latex_prose(doc.citation, western_quotes=True) if doc.citation else ""
 
+    macros_tex = doc.root / "rebuild/macros.tex"
+    if macros_tex.is_file():
+        preamble += "\n" + macros_tex.read_text(encoding="utf-8-sig")
     header_block = [preamble, r"\begin{document}"]
     if two_col:
         header_block.append(r"\twocolumn[\begin{@twocolumnfalse}")
@@ -765,12 +871,27 @@ def render_latex_document(
         header_block.append(r"\vspace{0.4\baselineskip}{\small " + authors_str + r"\par}")
     header_block.append(r"\end{center}")
 
+    def _replace_nonbody_fn_markers(rendered_tex: str, *, in_heading: bool = False) -> str:
+        def _sub(m: re.Match) -> str:
+            num = m.group(1)
+            if num not in doc.footnotes:
+                return m.group(0)
+            sup = rf"\textsuperscript{{[{num}]}}"
+            return rf"\texorpdfstring{{{sup}}}{{[{num}]}}" if in_heading else sup
+
+        return re.sub(r"\[(?:\^|\\textasciicircum\{\})(\d{1,3})\]", _sub, rendered_tex)
+
     if doc.abstract_blocks:
         header_block.append(r"\vspace{0.3\baselineskip}\begin{center}")
         header_block.append(r"\begin{minipage}{0.92\linewidth}")
         header_block.append(r"\hrule height 0.5pt\vspace{0.55\baselineskip}")
         header_block.append(r"{\small\noindent{\sffamily\gtfamily\bfseries 要旨}\hspace{0.75\zw}")
-        abs_paras = [inject_latex_text(b.text, doc, allow_display=False, punctuation=punctuation).strip() for b in doc.abstract_blocks if b.text.strip()]
+        abs_texts = [b.text for b in doc.abstract_blocks if b.text.strip()]
+        abs_texts[:1] = [strip_abstract_label(t) for t in abs_texts[:1]]
+        abs_paras = [
+            _replace_nonbody_fn_markers(inject_latex_text(t, doc, allow_display=False, punctuation=punctuation).strip())
+            for t in abs_texts
+        ]
         header_block.append("\n\n".join(abs_paras))
         header_block.append(r"\par}\vspace{0.55\baselineskip}\hrule height 0.5pt")
         header_block.append(r"\end{minipage}\end{center}\vspace{0.7\baselineskip}")
@@ -781,21 +902,31 @@ def render_latex_document(
         header_block.append(r"\end{@twocolumnfalse}]")
 
     emitted_fns: set[str] = set()
+    visible_blocks = [b for b in doc.body_blocks if b.kind != "footnote"]
+    caret_fn_nums = {
+        m.group(1)
+        for b in (*doc.abstract_blocks, *visible_blocks)
+        for m in re.finditer(r"\[\^(\d{1,3})\]", b.text)
+    }
 
     def attach_inline_footnotes(rendered_prose: str) -> str:
         def repl(m: re.Match) -> str:
-            num = m.group(1)
+            has_caret = bool(m.group(1))
+            num = m.group(2)
+            if not has_caret and num in caret_fn_nums:
+                return m.group(0)
             if num in doc.footnotes and num not in emitted_fns:
                 emitted_fns.add(num)
                 fn_body = inject_latex_text(doc.footnotes[num], doc, allow_display=False, punctuation=punctuation).strip()
                 if num.isdigit():
                     return rf"\footnote[{int(num)}]{{{fn_body}}}"
                 return rf"\footnote{{[{num}] {fn_body}}}"
+            if has_caret and num in doc.footnotes and num.isdigit():
+                return rf"\footnotemark[{int(num)}]"
             return m.group(0)
-        return re.sub(r"\[(\d{1,2})\]", repl, rendered_prose)
+        return re.sub(r"\[(\^|\\textasciicircum\{\})?(\d{1,3})\]", repl, rendered_prose)
 
     # Filter non-footnote body blocks and assemble with continuation-aware spacing (W1C12, W1C22)
-    visible_blocks = [b for b in doc.body_blocks if b.kind != "footnote"]
     body_chunks: list[str] = []
 
     for idx, blk in enumerate(visible_blocks):
@@ -804,17 +935,24 @@ def render_latex_document(
 
         if blk.kind == "heading":
             cmd = {2: "section", 3: "subsection", 4: "subsubsection"}.get(blk.level, "section")
-            htxt = inject_latex_text(blk.text, doc, allow_display=False, in_heading=True, punctuation=punctuation).strip().replace("\n", " ")
+            htxt = _replace_nonbody_fn_markers(
+                inject_latex_text(blk.text, doc, allow_display=False, in_heading=True, punctuation=punctuation).strip().replace("\n", " "),
+                in_heading=True,
+            )
             body_chunks.append(f"\n\n\\{cmd}{{{htxt}}}\n\n")
         elif blk.kind == "display_eq" and blk.eq_num:
             raw_eq = doc.equations.get(blk.eq_num)
             if raw_eq:
-                norm_eq = _structural_break_equation(_normalize_math_for_unicode_math(raw_eq))
-                eq_tex = _format_display_equation(norm_eq, blk.eq_num)
+                eq_tex = _render_display_eq_tex(raw_eq, blk.eq_num, doc.equation_row_tags.get(blk.eq_num))
             else:
                 eq_tex = f"⟦EQ:{blk.eq_num}⟧"
             lead_sep = "\n" if _introduces_display_eq(prev_blk) else "\n\n"
-            trail_sep = "\n" if _is_continuation_after_eq(next_blk) else "\n\n"
+            trail_sep = "\n" if _is_continuation_after_eq(next_blk, doc) else "\n\n"
+            body_chunks.append(f"{lead_sep}{eq_tex}{trail_sep}")
+        elif blk.kind == "paragraph" and (unnum_disp := _extract_unnum_display_im(blk.text, doc)) is not None:
+            eq_tex = _render_display_eq_tex(unnum_disp, "unnum_")
+            lead_sep = "\n" if _introduces_display_eq(prev_blk) else "\n\n"
+            trail_sep = "\n" if _is_continuation_after_eq(next_blk, doc) else "\n\n"
             body_chunks.append(f"{lead_sep}{eq_tex}{trail_sep}")
         elif blk.kind == "table" and blk.asset_key:
             tbl = doc.tables.get(blk.asset_key)
@@ -845,7 +983,10 @@ def render_latex_document(
             raw_t = blk.text.strip()
             head_lbl = ""
             rest = ""
-            if blk.label_title and raw_t.startswith(blk.label_title):
+            unlabelled = strip_theorem_label(blk.label_title or "", raw_t)
+            if unlabelled != raw_t:
+                head_lbl, rest = blk.label_title, unlabelled
+            elif blk.label_title and raw_t.startswith(blk.label_title):
                 head_lbl = blk.label_title
                 rest = raw_t[len(blk.label_title):].lstrip(" .．:：　")
             else:
@@ -870,7 +1011,7 @@ def render_latex_document(
         else:
             body = attach_inline_footnotes(inject_latex_text(blk.text, doc, allow_display=True, punctuation=punctuation).strip())
             # If preceded directly by display_eq continuation, do not emit leading blank line
-            if prev_blk and prev_blk.kind == "display_eq" and _is_continuation_after_eq(blk):
+            if _is_display_eq_block(prev_blk, doc) and _is_continuation_after_eq(blk, doc):
                 body_chunks.append(body)
             else:
                 body_chunks.append("\n\n" + body)
@@ -888,6 +1029,14 @@ def render_latex_document(
             tail_lines.append(rf"\item[{{\sffamily\gtfamily\bfseries [{num}]}}] {fbody}")
         tail_lines.append(r"\end{itemize}")
 
+    abbreviations = abbreviation_entries(doc.root)
+    if abbreviations:
+        tail_lines.append(r"\section{略語・英語表記一覧}")
+        tail_lines.append(r"\begin{itemize}[leftmargin=2em]")
+        for en, ja in abbreviations:
+            tail_lines.append(rf"\item {escape_latex_prose(en, punctuation=punctuation)}：{escape_latex_prose(ja, punctuation=punctuation)}")
+        tail_lines.append(r"\end{itemize}")
+
     if doc.reference_blocks:
         # Flush trailing floats (e.g., end-of-paper nomenclature tables) before References so they never split the bibliography
         if any(b.kind in ("table", "figure") for b in visible_blocks[-4:]):
@@ -896,7 +1045,8 @@ def render_latex_document(
         tail_lines.append(r"{\small\begin{list}{}{\setlength{\leftmargin}{1.6em}\setlength{\itemindent}{-1.6em}\setlength{\itemsep}{0.25\baselineskip}\setlength{\parsep}{0pt}}")
         for rblk in doc.reference_blocks:
             rtxt = escape_latex_prose(rblk.text.strip(), western_quotes=True)
-            tail_lines.append(rf"\item {rtxt}")
+            # \relax: a leading "[1]" must be printed, not read as the optional argument of \item
+            tail_lines.append(rf"\item\relax {rtxt}")
         tail_lines.append(r"\end{list}}")
 
     tail_lines.append(r"\end{document}")
@@ -915,12 +1065,14 @@ def compile_latex_bundle(
     columns: int = 1,
     fontsize_pt: float = 9.25,
     punctuation: str = "academic",
-    timeout_sec: int = 180,
+    timeout_sec: int | None = None,
 ) -> CompileReport:
     build_dir.mkdir(parents=True, exist_ok=True)
     tex_path = build_dir / "paper.ja.tex"
     tex_source = render_latex_document(doc, columns=columns, fontsize_pt=fontsize_pt, punctuation=punctuation)
-    tex_path.write_text(tex_source, encoding="utf-8")
+    if hit := unsafe_tex(tex_source):
+        raise ValueError(f"LaTeX validation failed for {doc.paper_id}: unsafe TeX primitive in rendered output: {hit}")
+    tex_path.write_text(tex_source, encoding="utf-8", newline="\n")
 
     fig_stage = build_dir / "figures"
     if doc.figures or any(t.image for t in doc.tables.values()):
@@ -958,21 +1110,32 @@ def compile_latex_bundle(
         "--halt-on-error",
         "paper.ja.tex",
     ]
-    env = os.environ.copy()
-    tex_bin_dir = str(lualatex.parent)
-    env["PATH"] = tex_bin_dir + os.pathsep + env.get("PATH", "")
+    env = platform_config.tex_env(lualatex)
 
+    if timeout_sec is None:
+        try:
+            timeout_sec = int(os.environ.get("PAPER_JA_LATEX_TIMEOUT", "") or 300)
+        except ValueError:
+            timeout_sec = 300
     proc = None
     for _ in range(2):
-        proc = subprocess.run(
-            cmd,
-            cwd=str(build_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=timeout_sec,
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(build_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired:
+            return CompileReport(
+                ok=False, pdf_path=None, tex_path=tex_path, log_path=None,
+                errors=[f"lualatex timed out after {timeout_sec}s (raise PAPER_JA_LATEX_TIMEOUT)"],
+                missing_chars=[], overfull_boxes=0, undefined_refs=0,
+            )
         if proc.returncode != 0:
             break
 
@@ -984,7 +1147,7 @@ def compile_latex_bundle(
     undef_refs = 0
 
     if log_path.is_file():
-        for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        for ln in log_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
             if ln.startswith("! "):
                 errors.append(ln)
             elif "Missing character: There is no " in ln:

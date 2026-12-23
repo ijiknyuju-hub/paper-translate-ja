@@ -1,18 +1,22 @@
-<#
+﻿<#
 .SYNOPSIS
   Windows automated setup for paper-translate-ja:
-  1. Installs uv + isolated Python 3.11 environment (pymupdf, pillow, pylatexenc)
-  2. Installs lightweight TinyTeX + Japanese academic typesetting packages (jlreq, luatexja, haranoaji, unicode-math)
-  3. Installs the Claude Code skill (~/.claude/skills/paper-translate-ja)
-  4. Runs `doctor --smoke-pdf` to verify end-to-end Japanese + math PDF compilation
+  1. Installs uv + isolated Python 3.11 environment (pymupdf, pillow)
+  2. Installs lightweight TinyTeX + Japanese academic typesetting packages (uses C:\ProgramData\TinyTeX when APPDATA contains spaces)
+  3. Installs the AI agent skill (paper-ja)
+  4. Runs `doctor --compile-check` to verify end-to-end Japanese + math PDF compilation
 #>
 [CmdletBinding()]
 param(
     [switch]$SkipSkillInstall,
-    [switch]$SkipSmokePdf
+    [switch]$SkipSmokePdf,
+    [ValidateSet("claude", "agents", "both")]
+    [string]$SkillTarget = "claude"
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $RepoRoot
 
@@ -42,20 +46,59 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 }
 
 & uv python install 3.11
+if ($LASTEXITCODE -ne 0) { throw "uv python install 3.11 failed (exit code $LASTEXITCODE)." }
 & uv sync
+if ($LASTEXITCODE -ne 0) { throw "uv sync failed (exit code $LASTEXITCODE)." }
 
 Write-Host "=== [2/4] Setting up TinyTeX + Japanese academic LaTeX packages ===" -ForegroundColor Cyan
-$tinyTexDir = Join-Path $env:APPDATA "TinyTeX"
-$lualatexBin = $null
+function Test-DirWritable([string]$DirPath) {
+    try {
+        $existed = Test-Path $DirPath
+        if (-not $existed) {
+            New-Item -ItemType Directory -Path $DirPath -Force | Out-Null
+        }
+        $probe = Join-Path $DirPath ".paper-ja-write-test-$PID"
+        Set-Content -Path $probe -Value "ok" -Encoding ASCII
+        Remove-Item -Force $probe
+        if (-not $existed) {
+            Remove-Item -Force $DirPath
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+$programDataDir = if ($env:ProgramData) { $env:ProgramData } else { "C:\ProgramData" }
+$tinyTexDir = if ($env:APPDATA -match "\s") {
+    Join-Path $programDataDir "TinyTeX"
+} else {
+    Join-Path $env:APPDATA "TinyTeX"
+}
+if (($tinyTexDir -eq (Join-Path $programDataDir "TinyTeX")) -and (-not (Test-DirWritable $tinyTexDir))) {
+    $localAppCandidate = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "TinyTeX" } else { "" }
+    if ($localAppCandidate -and ($localAppCandidate -notmatch "\s") -and (Test-DirWritable $localAppCandidate)) {
+        Write-Warning "Cannot write to $tinyTexDir; falling back to $localAppCandidate."
+        $tinyTexDir = $localAppCandidate
+    } else {
+        Write-Warning "Cannot write to $tinyTexDir; falling back to C:\TinyTeX."
+        $tinyTexDir = "C:\TinyTeX"
+    }
+}
 
 function Find-LuaLaTeX {
     $cands = @(
         (Join-Path $tinyTexDir "bin\windows\lualatex.exe"),
         (Join-Path $tinyTexDir "bin\win32\lualatex.exe"),
+        (Join-Path $env:APPDATA "TinyTeX\bin\windows\lualatex.exe"),
+        (Join-Path $env:APPDATA "TinyTeX\bin\win32\lualatex.exe"),
+        (Join-Path $env:LOCALAPPDATA "TinyTeX\bin\windows\lualatex.exe"),
+        (Join-Path $env:LOCALAPPDATA "TinyTeX\bin\win32\lualatex.exe"),
+        "C:\ProgramData\TinyTeX\bin\windows\lualatex.exe",
         "C:\TinyTeX\bin\windows\lualatex.exe"
     )
     foreach ($c in $cands) {
-        if (Test-Path $c) { return $c }
+        if ($c -and (Test-Path $c)) { return $c }
     }
     $cmd = Get-Command lualatex -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
@@ -64,7 +107,7 @@ function Find-LuaLaTeX {
 
 $lualatexBin = Find-LuaLaTeX
 if (-not $lualatexBin) {
-    Write-Host "Downloading Windows TinyTeX-1.zip (~90MB, no admin privileges required)..."
+    Write-Host "Installing TinyTeX into $tinyTexDir (~90MB)..."
     $zipPath = Join-Path $env:TEMP "TinyTeX-1.zip"
     $extractTmp = Join-Path $env:TEMP "TinyTeX-extract"
     if (Test-Path $extractTmp) { Remove-Item -Recurse -Force $extractTmp }
@@ -90,7 +133,6 @@ $texBinDir = Split-Path -Parent $lualatexBin
 if ($env:PATH -notlike "*$texBinDir*") {
     $env:PATH = "$texBinDir;$env:PATH"
 }
-# Persist TinyTeX bin dir in User PATH so future terminals and Claude Code see it automatically
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if (-not $userPath) { $userPath = "" }
 if ($userPath -notlike "*$texBinDir*") {
@@ -105,39 +147,78 @@ if (-not (Test-Path $tlmgr)) {
 }
 
 if ($tlmgr -and (Test-Path $tlmgr)) {
-    Write-Host "Installing Japanese academic LaTeX packages via tlmgr..."
+    Write-Host "Installing required Japanese academic LaTeX packages via tlmgr..."
     $pkgs = @(
         "luatexja", "jlreq", "haranoaji", "haranoaji-extra", "unicode-math",
-        "tex-gyre", "tex-gyre-math", "mathtools", "amsmath", "amsthm",
-        "booktabs", "tabularx", "multirow", "adjustbox", "collectbox",
-        "float", "caption", "enumitem", "xcolor", "hyperref",
+        "tex-gyre", "tex-gyre-math", "mathtools", "amsmath", "amscls", "amsfonts",
+        "booktabs", "tools", "multirow", "adjustbox", "collectbox", "graphics",
+        "float", "caption", "enumitem", "xcolor", "hyperref", "pgf", "pgfplots",
         "lualibs", "luaotfload", "ctablestack", "everyhook", "svn-prov", "xkeyval",
         "etoolbox", "oberdiek", "infwarerr", "kvoptions", "ltxcmds"
     )
     & $tlmgr install @pkgs
     if ($LASTEXITCODE -ne 0) {
-        Write-Warning "tlmgr install exited with $LASTEXITCODE (some packages may already be bundled or require update); continuing to verification..."
+        Write-Warning "tlmgr install exited with $LASTEXITCODE (some packages may already be bundled); continuing to verification..."
     }
 }
 
-Write-Host "=== [3/4] Installing Claude Code skill ===" -ForegroundColor Cyan
+Write-Host "=== [3/4] Installing AI agent skill (paper-ja) ===" -ForegroundColor Cyan
 if (-not $SkipSkillInstall) {
-    $skillDest = Join-Path $env:USERPROFILE ".claude\skills\paper-translate-ja"
-    New-Item -ItemType Directory -Force -Path (Join-Path $skillDest "references") | Out-Null
-    New-Item -ItemType Directory -Force -Path (Join-Path $skillDest "scripts") | Out-Null
-    Copy-Item -Force (Join-Path $RepoRoot "skill\SKILL.md") (Join-Path $skillDest "SKILL.md")
-    Copy-Item -Force (Join-Path $RepoRoot "skill\references\*") (Join-Path $skillDest "references\")
-    Copy-Item -Force (Join-Path $RepoRoot "scripts\*.py") (Join-Path $skillDest "scripts\")
-    Write-Host "Installed skill to $skillDest"
+    & uv run python setup\install_skill.py --target $SkillTarget --clean
+    if ($LASTEXITCODE -ne 0) { throw "install_skill.py failed (exit code $LASTEXITCODE)." }
 }
 
 Write-Host "=== [4/4] Running environment verification (doctor) ===" -ForegroundColor Cyan
-if ($SkipSmokePdf) {
-    & uv run python scripts\paper_translate_ja.py doctor
+if (-not $SkipSkillInstall) {
+    $skillRel = if ($SkillTarget -eq "agents") {
+        ".agents\skills\paper-ja\scripts\paper_ja.py"
+    } else {
+        ".claude\skills\paper-ja\scripts\paper_ja.py"
+    }
+    $doctorScript = Join-Path $env:USERPROFILE $skillRel
 } else {
-    & uv run python scripts\paper_translate_ja.py doctor --smoke-pdf
+    $doctorScript = Join-Path $RepoRoot "scripts\paper_ja.py"
 }
-if ($LASTEXITCODE -ne 0) {
-    throw "Environment doctor failed. Check the JSON report above."
+
+$doctorArgs = @("run", "--script", $doctorScript, "doctor", "--json")
+if (-not $SkipSmokePdf) {
+    $doctorArgs += "--compile-check"
 }
-Write-Host "`nSetup complete! You can now translate papers with Claude Code or scripts\paper_translate_ja.py." -ForegroundColor Green
+
+Push-Location $env:TEMP
+try {
+    $doctorJson = (& uv @doctorArgs | Out-String)
+    $doctorExit = $LASTEXITCODE
+} finally {
+    Pop-Location
+}
+
+if (-not $doctorJson.Trim()) {
+    throw "doctor produced no output (exit code $doctorExit)."
+}
+$report = $doctorJson | ConvertFrom-Json
+
+if (-not $report.python.ok) {
+    throw "Python check failed: $($report.python | ConvertTo-Json -Compress)"
+}
+if (-not $report.tex.ok) {
+    throw "TeX check failed: $($report.tex | ConvertTo-Json -Compress)"
+}
+if ((-not $SkipSmokePdf) -and (-not $report.compile_check.ok)) {
+    throw "LuaLaTeX compile check failed: $($report.compile_check.detail)"
+}
+
+Write-Host "[OK] Python   $($report.python.version) / pymupdf $($report.python.pymupdf) / pillow $($report.python.pillow)" -ForegroundColor Green
+Write-Host "[OK] TeX      $($report.tex.tools.lualatex)" -ForegroundColor Green
+if (-not $SkipSmokePdf) {
+    Write-Host "[OK] Compile  $($report.compile_check.detail)" -ForegroundColor Green
+}
+
+if ((-not $report.translation.api_key_set) -and (-not $report.translation.local_ok)) {
+    Write-Warning "PLAMO_API_KEY is not set yet (and no local GGUF model was found)."
+    Write-Host "Register PLAMO_API_KEY in Windows User Environment Variables, then re-run:" -ForegroundColor Yellow
+    Write-Host "  uv run --script `"$doctorScript`" doctor" -ForegroundColor Yellow
+} else {
+    Write-Host "`nSetup complete! You can now translate papers with your AI agent or paper_ja.py." -ForegroundColor Green
+}
+Write-Host "開いている Claude Code やターミナルがある場合は PATH 反映のため一度再起動してください。" -ForegroundColor Cyan

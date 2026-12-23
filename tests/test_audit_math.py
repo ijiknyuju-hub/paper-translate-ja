@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""audit_math with a mock vision model (no network); the syntax gate uses the real LuaLaTeX."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+_HERE = Path(__file__).resolve().parent
+for _p in (_HERE, _HERE.parent / "scripts"):
+    if _p.is_dir() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import pymupdf as fitz
+
+import audit_math as am
+import paper_ja
+from paper_ir import load_paper_document, math_audit_hashes, math_stamp_valid
+
+LEAD = ["Alpha passengers board the vehicle with value", "Bravo drivers then report another quantity"]
+FORMULAS = {
+    "1": r"y = \bar{a} + b_{1}",
+    "2": r"p \le q + r'_{i}",
+    "3": r"w = \frac{c}{d + e}",
+}
+
+
+def stamp_math(paper: Path) -> None:
+    """Give a synthetic PDF-derived paper a source PDF and a passing math audit stamp (shared with other tests)."""
+    src = paper / "SOURCE.txt"
+    if not src.is_file():
+        pdf = paper / "source.pdf"
+        with fitz.open() as doc:
+            doc.new_page().insert_textbox(fitz.Rect(40, 40, 550, 700), "Plain synthetic source text. " * 20)
+            doc.save(pdf)
+        src.write_text(str(pdf) + "\n", encoding="utf-8")
+    (paper / "meta").mkdir(exist_ok=True)
+    (paper / "meta/math_audit.json").write_text(
+        json.dumps({"passed": True, "hashes": math_audit_hashes(paper.resolve())}), encoding="utf-8")
+
+
+def make_paper(root: Path) -> Path:
+    paper = root / "p"
+    for d in ("sections", "ja/parts", "rebuild", "meta"):
+        (paper / d).mkdir(parents=True)
+    pdf = paper / "source.pdf"
+    with fitz.open() as doc:
+        for i, lead in enumerate(LEAD):
+            page = doc.new_page()
+            page.insert_text((60, 100), f"{lead} x and continue with ordinary words {i}.")
+            page.insert_text((60, 140), "Plain filler sentence so that the page has a real text layer.")
+        doc.save(pdf)
+    (paper / "SOURCE.txt").write_text(f"{pdf}\n", encoding="utf-8")
+    body = [f"{lead} ⟦IM:im001⟧ and continue with ordinary words {i}." for i, lead in enumerate(LEAD)]
+    body += [f"⟦EQ:{n}⟧" for n in FORMULAS]
+    (paper / "sections/01-intro.txt").write_text("\n\n".join(body) + "\n", encoding="utf-8")
+    (paper / "ja/parts/01-intro.ja.txt").write_text(
+        "\n\n".join(["値は ⟦IM:im001⟧ です。", "量は ⟦IM:im001⟧ です。"] + body[2:]) + "\n", encoding="utf-8")
+    (paper / "rebuild/inline-math.json").write_text(json.dumps({"inline": {"im001": "x_i"}}), encoding="utf-8")
+    (paper / "rebuild/equations.json").write_text(json.dumps({"equations": FORMULAS}), encoding="utf-8")
+    return paper
+
+
+def mock_vision(printed_on_page_2: str = "x^i", blind: bool = False):
+    """Knows what each page prints; `blind` answers ok to everything."""
+    correct = {1: {"x_i", *FORMULAS.values()}, 2: {printed_on_page_2, *FORMULAS.values()}}
+    fixes = {(2, "x_i"): printed_on_page_2}
+
+    def vision(model, system, content):
+        items = json.loads(content[-1]["text"].split("Items:\n", 1)[1])
+        out = []
+        for it in items:
+            good = blind or it["current_latex"] in correct[it["page"]]
+            out.append({"id": it["id"], "printed_latex": "", "diff_note": "" if good else "differs",
+                        "status": "ok" if good else "mismatch",
+                        "fixed_latex": "" if good else fixes.get((it["page"], it["current_latex"]), "")})
+        return json.dumps(out), {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0}
+
+    return vision
+
+
+class AuditMathTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paper = make_paper(Path(self.tmp.name)).resolve()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_seven_canary_types(self):
+        latex = [r"x_{i} = y", r"\bar{a} + 1", r"f'(t)", r"a \le b", r"\frac{c}{d+e}", r"q_{1}", r"u = v + w"]
+        items = [{"kind": "EQ", "ref": str(n), "latex": t, "page": 1, "context": "", "flags": []}
+                 for n, t in enumerate(latex)]
+        canaries = am.make_canaries(items)
+        self.assertEqual({c["mutation"] for c in canaries}, set(am.MUTATIONS))
+        self.assertTrue(all(c["latex"] != c["original"] for c in canaries))
+
+    def test_split_one_page_then_stamp(self):
+        report = am.audit_math(self.paper, vision=mock_vision())
+        self.assertTrue(report["passed"], report["unresolved"])
+        self.assertEqual(report["math_canary_recall"], 1.0)
+        self.assertEqual(report["applied"][0]["split_id"], "im_split_01")
+        for rel in ("sections/01-intro.txt", "ja/parts/01-intro.ja.txt"):
+            text = (self.paper / rel).read_text(encoding="utf-8")
+            self.assertEqual((text.count("⟦IM:im001⟧"), text.count("⟦IM:im_split_01⟧")), (1, 1), rel)
+        inline = load_paper_document(self.paper).inline_math
+        self.assertEqual((inline["im001"], inline["im_split_01"]), ("x_i", "x^i"))
+        self.assertTrue(math_stamp_valid(self.paper))
+        with (self.paper / "sections/01-intro.txt").open("a", encoding="utf-8") as f:
+            f.write("\nLater edit.\n")
+        self.assertFalse(math_stamp_valid(self.paper))
+
+    def test_lualatex_and_safety_reject(self):
+        for bad, reason in ((r"\frac{x", "does not compile"), (r"\directlua{os.exit()}", "unsafe")):
+            report = am.audit_math(self.paper, vision=mock_vision(bad))
+            self.assertFalse(report["passed"])
+            self.assertTrue(any(reason in u["reason"] for u in report["unresolved"]), report["unresolved"])
+            self.assertNotIn(bad, (self.paper / "rebuild/inline-math.json").read_text(encoding="utf-8"))
+            self.assertFalse(math_stamp_valid(self.paper))
+
+    def test_blind_reader_cannot_stamp(self):
+        report = am.audit_math(self.paper, vision=mock_vision(blind=True))
+        self.assertEqual((report["math_canary_recall"], report["passed"], report["applied"]), (0.0, False, []))
+
+    def test_replaced_symbol_is_swept(self):
+        eqs = {"1": r"s \in \mathcal{F}_1", "2": r"t \in \mathcal{F}_2", "3": r"p \le q + r'_{i}"}
+        (self.paper / "rebuild/equations.json").write_text(json.dumps({"equations": eqs}), encoding="utf-8")
+        truth = {"x_i", r"s \in \digamma_1", r"t \in \digamma_2", eqs["3"]}
+
+        def vision(model, system, content):
+            out = []
+            for it in json.loads(content[-1]["text"].split("Items:\n", 1)[1]):
+                tex = it["current_latex"]
+                lazy = tex == eqs["2"] and not any("wrong symbol" in f for f in it["risk_flags"])
+                good = tex in truth or lazy
+                out.append({"id": it["id"], "diff_note": "" if good else "glyph", "status": "ok" if good else "mismatch",
+                            "fixed_latex": "" if good else tex.replace(r"\mathcal{F}", r"\digamma")})
+            return json.dumps(out), {}
+
+        report = am.audit_math(self.paper, vision=vision)
+        self.assertEqual(sorted(a["ref"] for a in report["applied"]), ["1", "2"], report["unresolved"])
+        self.assertEqual(report["symbol_sweep"]["symbols"], [r"\mathcal{F}"])
+
+    def test_reply_parsing(self):
+        rows = am.parse_reply(r'x [{"id": "m001", "fixed_latex": "\beta + \\frac{a}{b}", "status": "ok"}] y')
+        self.assertEqual(rows[0]["fixed_latex"], r"\beta + \frac{a}{b}")
+        self.assertEqual(am.verdict({"status": "ok", "diff_note": "prime missing"}), "mismatch")
+        self.assertEqual(am.verdict(None), "unreadable")
+
+    def test_census_dots_underline_and_negated_relations(self):
+        flags = am.census({
+            "a": r"\dot{x}",
+            "b": r"\ddot{y}",
+            "c": r"\underline{z}",
+            "d": r"x \notin S",
+            "e": r"a \neq b",
+            "f": r"a \ne b",
+            "g": r"A \not\subset B",
+            "h": "x ∉ S",
+            "i": "a ≠ b",
+            "j": r"x + y",
+        })
+        for k in ("a", "b", "c"):
+            self.assertIn("accent or prime", flags[k], k)
+        for k in ("d", "e", "f", "g", "h", "i"):
+            self.assertIn("negated relation", flags[k], k)
+        self.assertEqual(flags["j"], [])
+        self.assertIn(r"dots above or lines below letters (\dot, \ddot, \underline)", am.SYSTEM_PROMPT)
+        self.assertIn(r"negation slashes through relations (\notin versus \in, \neq versus =)", am.SYSTEM_PROMPT)
+
+    def test_cache_skip_zero_calls_and_no_cache(self):
+        # All items pass on page 1 and page 2 (EQ:3 returns source_erratum_suspect to verify caching both statuses).
+        seen_batches = []
+        base_vision = mock_vision(printed_on_page_2="x_i")
+
+        def counting_vision(model, system, content):
+            items = json.loads(content[-1]["text"].split("Items:\n", 1)[1])
+            seen_batches.append(items)
+            text, usage = base_vision(model, system, content)
+            parsed = json.loads(text)
+            for row, it in zip(parsed, items):
+                if it["current_latex"] == FORMULAS["3"] and row["status"] == "ok":
+                    row["status"] = "source_erratum_suspect"
+                    row["diff_note"] = "printed erratum"
+            return json.dumps(parsed), usage
+
+        r1 = am.audit_math(self.paper, vision=counting_vision)
+        self.assertTrue(r1["passed"], r1)
+        self.assertEqual(r1["cached_hits"], 0)
+        self.assertGreater(r1["calls"], 0)
+        self.assertTrue((self.paper / "_scratch/math-audit/cache.json").is_file())
+        self.assertEqual(len(r1["source_erratum_suspects"]), 1)
+
+        # Second run: 100% cache hit -> 0 vision calls, still passes and writes valid stamp.
+        seen_batches.clear()
+        r2 = am.audit_math(self.paper, vision=counting_vision)
+        self.assertTrue(r2["passed"], r2)
+        self.assertEqual(r2["calls"], 0)
+        self.assertEqual(r2["cached_hits"], r2["items"])
+        self.assertIsNone(r2["math_canary_recall"])
+        self.assertEqual(seen_batches, [])
+        self.assertEqual(len(r2["source_erratum_suspects"]), 1)
+        self.assertTrue(math_stamp_valid(self.paper))
+
+        # Third run with use_cache=False: ignores cache and calls vision again.
+        seen_batches.clear()
+        r3 = am.audit_math(self.paper, vision=counting_vision, use_cache=False)
+        self.assertTrue(r3["passed"])
+        self.assertEqual(r3["cached_hits"], 0)
+        self.assertGreater(r3["calls"], 0)
+
+        # Partial cache hit: edit EQ:1 -> only EQ:1 (+ canary batch) sent to vision.
+        eqs = dict(FORMULAS)
+        eqs["1"] = r"y = \bar{a} + b_{2}"
+        (self.paper / "rebuild/equations.json").write_text(json.dumps({"equations": eqs}), encoding="utf-8")
+        seen_batches.clear()
+
+        def partial_vision(model, system, content):
+            items = json.loads(content[-1]["text"].split("Items:\n", 1)[1])
+            seen_batches.append(items)
+            out = []
+            for it in items:
+                good = it["current_latex"] in {"x_i", *eqs.values()}
+                out.append({"id": it["id"], "printed_latex": "", "diff_note": "" if good else "diff",
+                            "status": "ok" if good else "mismatch", "fixed_latex": ""})
+            return json.dumps(out), {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0}
+
+        r4 = am.audit_math(self.paper, vision=partial_vision)
+        self.assertTrue(r4["passed"], r4)
+        self.assertEqual(r4["cached_hits"], r4["items"] - 1)
+        # First batch should contain only the single uncached formula (EQ:1).
+        non_canary_counts = sorted(len(b) for b in seen_batches)
+        self.assertEqual(non_canary_counts[0], 1)
+
+    def test_cache_integrates_with_symbol_sweep(self):
+        eqs = {"1": r"s \in \mathcal{F}_1", "2": r"t \in \mathcal{F}_2", "3": r"p \le q + r'_{i}"}
+        (self.paper / "rebuild/equations.json").write_text(json.dumps({"equations": eqs}), encoding="utf-8")
+
+        # Pre-seed cache with EQ:2 as ok (simulating an earlier run that missed \mathcal{F} on EQ:2).
+        with fitz.open(self.paper / "source.pdf") as doc:
+            items = am.collect_items(self.paper, doc)["items"]
+        pdf_hash = am.sha256_file(self.paper / "source.pdf")
+        eq2_item = next(it for it in items if it["kind"] == "EQ" and it["ref"] == "2")
+        eq2_key = am._cache_key(pdf_hash, am.DEFAULT_MODEL, eq2_item)
+        cache_path = self.paper / "_scratch/math-audit/cache.json"
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps({eq2_key: {"status": "ok", "diff_note": "", "printed_latex": "", "fixed_latex": ""}}),
+                              encoding="utf-8")
+
+        truth = {"x_i", r"s \in \digamma_1", r"t \in \digamma_2", eqs["3"]}
+        swept_seen = []
+
+        def vision(model, system, content):
+            batch = json.loads(content[-1]["text"].split("Items:\n", 1)[1])
+            out = []
+            for it in batch:
+                tex = it["current_latex"]
+                if tex == eqs["2"] and any("wrong symbol" in f for f in it["risk_flags"]):
+                    swept_seen.append(it)
+                lazy = tex == eqs["2"] and not any("wrong symbol" in f for f in it["risk_flags"])
+                good = tex in truth or lazy
+                out.append({"id": it["id"], "diff_note": "" if good else "glyph", "status": "ok" if good else "mismatch",
+                            "fixed_latex": "" if good else tex.replace(r"\mathcal{F}", r"\digamma")})
+            return json.dumps(out), {}
+
+        report = am.audit_math(self.paper, vision=vision)
+        self.assertEqual(report["cached_hits"], 1)
+        self.assertTrue(swept_seen)
+        self.assertEqual(sorted(a["ref"] for a in report["applied"]), ["1", "2"], report["unresolved"])
+        self.assertEqual(report["symbol_sweep"]["symbols"], [r"\mathcal{F}"])
+        saved_cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        self.assertNotIn(eq2_key, saved_cache)
+
+    def test_auto_fill_draft_and_cli_wiring(self):
+        draft = Path(self.tmp.name) / "draft"
+        draft.mkdir()
+        pdf = self.paper / "source.pdf"
+        (draft / "summary.v2.json").write_text(json.dumps({"source_pdf": str(pdf)}), encoding="utf-8")
+        blocks = [
+            {"id": "b0001", "page": 1, "kind": "paragraph",
+             "text": "Let ⟦MC:c0001⟧ and ⟦MC:c0002⟧ with ⟦MC:c0003⟧ and ⟦MC:c0004⟧ and ⟦MC:c0005⟧."},
+            {"id": "b0002", "page": 1, "kind": "display", "eq_number": "1", "text": "y = x (1)"},
+            {"id": "b0003", "page": 1, "kind": "paragraph",
+             "text": "Existing ⟦MC:c0006⟧ ⟦MC:c0007⟧ ⟦MC:c0008⟧ stay untouched."},
+            {"id": "b0004", "page": 1, "kind": "display", "eq_number": "2", "text": "a = b (2)"},
+            {"id": "b0005", "page": 1, "kind": "display", "eq_number": "3", "text": "bad (3)"},
+        ]
+        (draft / "blocks.json").write_text(json.dumps(blocks), encoding="utf-8")
+        (draft / "structure.blocks.json").write_text(json.dumps({"version": 1, "blocks": {}}), encoding="utf-8")
+        candidates = {
+            f"c000{i}": {
+                "raw": f"raw{i}",
+                "signature": f"sig{i}",
+                "auto_latex": None,
+                "is_display": False,
+                "occurrences": [{"block": "b0001" if i <= 5 else "b0003", "page": 1, "bbox": [0, 0, 10, 10]}],
+            }
+            for i in range(1, 9)
+        }
+        (draft / "math-candidates.v2.json").write_text(json.dumps(candidates), encoding="utf-8")
+        map_template = {
+            "c0001": {"latex": None, "raw": "raw1", "auto": False},
+            "c0002": {"latex": None, "raw": "raw2", "auto": False},
+            "c0003": {"latex": None, "raw": "raw3", "auto": False},
+            "c0004": {"latex": None, "raw": "raw4", "auto": False},
+            "c0005": {"latex": "", "raw": "raw5", "auto": False},
+            "c0006": {"latex": "x_0", "raw": "raw6", "auto": True},
+            "c0007": {"latex": False, "raw": "raw7", "auto": False},
+            "c0008": {"latex": "drop", "raw": "raw8", "auto": False},
+        }
+        (draft / "math-map.template.json").write_text(json.dumps(map_template), encoding="utf-8")
+        (draft / "equations.template.json").write_text(
+            json.dumps({"equations": {"1": None, "2": "a = b", "3": None}}), encoding="utf-8")
+
+        seen_ids = []
+
+        def fake_vision(model, system, content):
+            self.assertEqual(model, "claude-sonnet-5-6")
+            items = json.loads(content[-1]["text"].split("Items:\n", 1)[1])
+            seen_ids.extend(it["id"] for it in items)
+            responses = {
+                "MC:c0001": {"id": "MC:c0001", "action": "math", "latex": r"$\alpha + \beta$ \tag{9}"},
+                "MC:c0002": {"id": "MC:c0002", "action": "text", "latex": ""},
+                "MC:c0003": {"id": "MC:c0003", "action": "drop", "latex": ""},
+                "MC:c0004": {"id": "MC:c0004", "action": "unreadable", "latex": ""},
+                "MC:c0005": {"id": "MC:c0005", "action": "math", "latex": r"\directlua{os.exit()}"},
+                "EQ:1": {"id": "EQ:1", "action": "math", "latex": r"$$y = \dot{x} \tag{1}$$"},
+                "EQ:3": {"id": "EQ:3", "action": "math", "latex": r"\input{/etc/passwd}"},
+            }
+            out = [responses[it["id"]] for it in items if it["id"] in responses]
+            return json.dumps(out), {"input_tokens": 10, "output_tokens": 5, "cost_usd": 0.01}
+
+        res = am.auto_fill_draft(draft, vision=fake_vision)
+        self.assertEqual(sorted(seen_ids), ["EQ:1", "EQ:3", "MC:c0001", "MC:c0002", "MC:c0003", "MC:c0004", "MC:c0005"])
+        self.assertEqual(res, {
+            "filled_inline": 3,
+            "remaining_inline": 2,
+            "filled_equations": 1,
+            "remaining_equations": 1,
+            "calls": 1,
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cost_usd": 0.01,
+        })
+        saved_map = json.loads((draft / "math-map.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved_map["c0001"]["latex"], r"\alpha + \beta")
+        self.assertIs(saved_map["c0002"]["latex"], False)
+        self.assertEqual(saved_map["c0003"]["latex"], "drop")
+        self.assertIsNone(saved_map["c0004"]["latex"])
+        self.assertEqual(saved_map["c0005"]["latex"], "")
+        self.assertEqual(saved_map["c0006"]["latex"], "x_0")
+        self.assertIs(saved_map["c0007"]["latex"], False)
+        self.assertEqual(saved_map["c0008"]["latex"], "drop")
+        saved_eq = json.loads((draft / "equations.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved_eq["equations"], {"1": r"y = \dot{x}", "2": "a = b", "3": None})
+
+        # Fill remaining items manually and confirm next run makes 0 calls.
+        saved_map["c0004"]["latex"] = "z"
+        saved_map["c0005"]["latex"] = "w"
+        saved_eq["equations"]["3"] = "c = d"
+        (draft / "math-map.json").write_text(json.dumps(saved_map), encoding="utf-8")
+        (draft / "equations.json").write_text(json.dumps(saved_eq), encoding="utf-8")
+        res2 = am.auto_fill_draft(draft, vision=lambda *a: (_ for _ in ()).throw(AssertionError("should not call")))
+        self.assertEqual((res2["calls"], res2["remaining_inline"], res2["remaining_equations"]), (0, 0, 0))
+
+        # CLI wiring checks for `paper_ja auto-fill` and `paper_ja audit-math --no-cache`.
+        with mock.patch("audit_math.auto_fill_draft", return_value={"calls": 0}) as af_mock, \
+                mock.patch("paper_ja.configure_utf8_stdio"), mock.patch("sys.stdout"):
+            rc = paper_ja.main(["auto-fill", str(draft), "--model", "claude-sonnet-5-6", "--workers", "2"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(af_mock.call_args.kwargs, {"model": "claude-sonnet-5-6", "workers": 2})
+
+        with mock.patch("audit_math.audit_math", return_value={"passed": True}) as am_mock, \
+                mock.patch("paper_ja.configure_utf8_stdio"), mock.patch("audit_math.configure_utf8_stdio"), \
+                mock.patch("sys.stdout"):
+            rc = paper_ja.main(["audit-math", str(self.paper), "--no-cache"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(am_mock.call_args.kwargs["use_cache"])
+
+
+if __name__ == "__main__":
+    unittest.main()

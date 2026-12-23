@@ -4,7 +4,7 @@
 Supports both:
 1. New v2 papers with `meta/structure.json` preserving block kinds (heading, theorem,
    proof, caption, footnote, list, display, paragraph).
-2. Legacy translated manuscripts including legacy inline `$` / `$`...`$`
+2. Existing `papers-ja` manuscripts (34+ papers) including legacy inline `$` / `$`...`$`
    syntax, `fig1.png` / `fig-1.png` naming, Roman numeral headings (`I. はじめに`),
    and provenance-derived `reader_trust` (preventing unaudited v2 translations from
    inheriting stale `high` trust labels).
@@ -13,19 +13,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import csv
-import hashlib
 import io
 import json
 from pathlib import Path
 import re
 from typing import Any
 
+from common import find_source_pdf, sha256_file, sub_cell_math_spans
+
 
 EQ_RE = re.compile(r"⟦EQ:([A-Za-z0-9._-]+)⟧")
 IM_RE = re.compile(r"⟦IM:([A-Za-z0-9._-]+)⟧")
 ASSET_STANDALONE_RE = re.compile(r"^⟦(TABLE|FIG):([A-Za-z0-9._-]+)⟧$")
 ASSET_ANY_RE = re.compile(r"⟦(TABLE|FIG):([A-Za-z0-9._-]+)⟧")
-REF_STEM_RE = re.compile(r"(?:^|[-_])(?:references?|bibliography)(?:$|[-_])", re.I)
+REF_STEM_RE = re.compile(r"(?:^|[-_])(?:references?|refs?|bibliography)(?:$|[-_])", re.I)
 
 # Supports Arabic ("1. はじめに", "3.1.2 ..."), Appendix sub ("B.2 ケースII"), Roman ("I. はじめに"), "第1節", "付録A"
 HEADING_NUM_JA = re.compile(
@@ -37,18 +38,61 @@ INTRO_START_RE = re.compile(
     re.I,
 )
 THEOREM_JA = re.compile(
-    r"^(命題|定理|補題|系|仮定|定義|注|例)\s*([A-Z]?\d*(?:\.\d+)*)(?:[\s　.．:：（(]|$)"
+    r"^(命題|定理|補題|系|仮定|定義|注釈|備考|注|例)(?:"
+    r"\s*([A-Z](?:[.．]\d+)+[a-z]?|[A-Z]?\d+(?:[.．]\d+)*[a-z]?|(?-i:[IVXL]+))(?![A-Za-z0-9]|[.．]\d)"
+    r"(?:[.．:：](?!\d)|\s*[（(]|\s*$|[\s　]+(?!(?:は|が|に|で|を|と|の|も|や|より|から|では|において|および|及び|または|、|，)))"
+    r"|(?![\s　]*(?:\d|[A-Z][.．]\d|[A-Z]\d|[A-Z]\b|[IVXL]+\b))(?:[.．:：](?!\d)|\s*[（(]|\s*$)"
+    r")"
 )
 PROOF_JA = re.compile(r"^(証明)(?:[\s　.．:：（(]| of |\S{0,15}の証明)")
 CAPTION_JA = re.compile(
-    r"^(?:図|表|Fig(?:ure)?\.?|Table)\s*([A-Z]?\d+(?:\.\d+)?)(?:[\s　.．:：]|$)", re.I
+    r"^(?:図|表|Fig(?:ure)?\.?|Table)\s*([A-Z]?\d+(?:\.\d+)?(?!\.?\d)|(?-i:[IVXL]+)(?![A-Za-z]))"
+    # untranslated prose such as `Figure 1 shows ...` is not a caption either
+    r"(?!\s+(?-i:shows?|illustrates?|characteri[sz]es?|presents?|summari[sz]es?|depicts?|compares?|plots?|lists?|reports?|demonstrates?|gives?|displays?|indicates?|is|are|has|have|provides?|describes?|contains?)\b)"
+    # `図 9 は，…` / `図 10 および…` is prose about a figure, not its caption
+    r"(?:[.．:：—–-]|\s*$|[\s　]+(?!は|が|に|で|を|と|の|も|や|、|，|および|及び))", re.I
 )
-FOOTNOTE_JA = re.compile(r"^\[(\d+)\]\s+(.+)$", re.S)
+FOOTNOTE_JA = re.compile(r"^\[\^?(\d+)\]\s+(.+)$", re.S)
+
+_JA_CHAR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+_EN_TABLE_CAP_PREFIX_RE = re.compile(
+    r"^(?:TABLE|Table)\s+([IVXLCDM]+|[A-Z]?\d+(?:\.\d+)?)\s*([:.．：—–-])"
+)
+_EN_FIG_CAP_PREFIX_RE = re.compile(
+    r"^(?:FIGURE|Figure|FIG\.?|Fig\.?)\s+([IVXLCDM]+|[A-Z]?\d+(?:\.\d+)?)\s*([:.．：—–-])"
+)
+_MODEL_LABEL_ROW_RE = re.compile(r"&?\s*\\text\{[^{}]+\}\s*(?:&\s*(?:\\q?quad)?)?")
 
 LEGACY_BACKTICK_MATH_RE = re.compile(r"\$`([^`\n]+)`\$")
 LEGACY_DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.S)
 # Inline $...$: require non-space boundaries, disallow crossing blank lines, and filter currency below
-LEGACY_DOLLAR_MATH_RE = re.compile(r"(?<!\\)\$(?!\$)(?!\s)([^$\n]+?)(?<!\s)(?<!\\)\$(?!\$)")
+
+
+@dataclass(frozen=True)
+class PaperLayout:
+    """Canonical paths inside one paper folder."""
+    root: Path
+
+    sections = property(lambda self: self.root / "sections")
+    ja_parts = property(lambda self: self.root / "ja/parts")
+    figures = property(lambda self: self.root / "figures")
+    rebuild = property(lambda self: self.root / "rebuild")
+    meta = property(lambda self: self.root / "meta")
+    scratch = property(lambda self: self.root / "_scratch")
+    tables = property(lambda self: self.rebuild / "tables")
+    tables_ja = property(lambda self: self.rebuild / "tables-ja")
+    equations_json = property(lambda self: self.rebuild / "equations.json")
+    inline_math_json = property(lambda self: self.rebuild / "inline-math.json")
+    macros_tex = property(lambda self: self.rebuild / "macros.tex")
+    symbols_json = property(lambda self: self.rebuild / "symbols.json")
+    glossary_json = property(lambda self: self.rebuild / "glossary.json")
+    status_md = property(lambda self: self.rebuild / "STATUS.md")
+    page_map_json = property(lambda self: self.meta / "page_map.json")
+    structure_json = property(lambda self: self.meta / "structure.json")
+    audit_json = property(lambda self: self.meta / "audit.json")
+    math_audit_json = property(lambda self: self.meta / "math_audit.json")
+    paper_json = property(lambda self: self.meta / "paper.json")
+    source_txt = property(lambda self: self.root / "SOURCE.txt")
 
 
 @dataclass
@@ -118,14 +162,138 @@ class PaperDocument:
     missing_assets: list[str]
     unreferenced_parts: list[str]
     input_hashes: dict[str, str]
+    prose_trust: str = "unverified"  # verified | ai_checked | stale | legacy | unverified
+    math_trust: str = "unverified"  # verified | tex_source | stale | unverified
+    equation_row_tags: dict[str, list[str]] = field(default_factory=dict)
 
 
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+def _split_top_level_rows(env_body: str) -> list[str]:
+    """Split `align`/`gather` rows on `\\\\` outside nested `\\begin{...}...\\end{...}`."""
+    rows: list[str] = []
+    depth = 0
+    i = 0
+    start = 0
+    while i < len(env_body):
+        if env_body.startswith(r"\begin{", i):
+            depth += 1
+            i += 7
+            continue
+        if env_body.startswith(r"\end{", i):
+            depth = max(0, depth - 1)
+            i += 5
+            continue
+        if depth == 0 and env_body.startswith(r"\\", i):
+            rows.append(env_body[start:i])
+            i += 2
+            if i < len(env_body) and env_body[i] == "*":
+                i += 1
+            while i < len(env_body) and env_body[i] in " \t":
+                i += 1
+            if i < len(env_body) and env_body[i] == "[":
+                close = env_body.find("]", i)
+                if close != -1:
+                    i = close + 1
+            start = i
+            continue
+        i += 1
+    tail = env_body[start:].strip()
+    if tail:
+        rows.append(tail)
+    return rows
+
+
+def unwrap_outer_multirow(tex: str) -> tuple[str, list[str]] | None:
+    """If `tex` is a single outer `\\begin{aligned|gathered}...\\end{...}`, return (env, top_level_rows)."""
+    s = tex.strip()
+    m = re.match(r"^\\begin\{(aligned|gathered)\}(?:\[(?:t|b|c)\])?", s)
+    if not m:
+        return None
+    env = m.group(1)
+    end_tok = rf"\end{{{env}}}"
+    if not s.endswith(end_tok):
+        return None
+    inner = s[m.end():-len(end_tok)]
+    depth = 0
+    for tok in re.finditer(rf"\\(begin|end)\{{{env}\}}", inner):
+        depth += 1 if tok.group(1) == "begin" else -1
+        if depth < 0:
+            return None
+    if depth != 0:
+        return None
+    rows = [r.strip() for r in _split_top_level_rows(inner.strip())]
+    return env, rows
+
+
+def normalize_caption_label(text: str) -> str:
+    """Normalize leading English `TABLE II:` / `Figure 1.` to `表 II:` / `図 1.` when Japanese text is present."""
+    if not text or not _JA_CHAR_RE.search(text):
+        return text
+    s = text.strip()
+    m = _EN_TABLE_CAP_PREFIX_RE.match(s)
+    if m:
+        return f"表 {m.group(1)}{m.group(2)}" + s[m.end():]
+    m = _EN_FIG_CAP_PREFIX_RE.match(s)
+    if m:
+        return f"図 {m.group(1)}{m.group(2)}" + s[m.end():]
+    return text
+
+
+def _norm_thm_label(s: str) -> str:
+    cleaned = re.sub(r"[\s　]+", "", s.replace("．", ".").strip()).rstrip(".:：")
+    return re.sub(r"^(?:注釈|備考)", "注", cleaned)
+
+
+def _para_starts_with_label(para: str, lbl: str) -> bool:
+    norm_lbl = _norm_thm_label(lbl)
+    if not norm_lbl:
+        return False
+    m = THEOREM_JA.match(para.strip())
+    if m:
+        m_lbl = _norm_thm_label(m.group(1) + (m.group(2) or ""))
+        if m_lbl == norm_lbl:
+            return True
+    norm_p = re.sub(r"[\s　]+", "", para.strip().replace("．", "."))
+    if norm_p.startswith(norm_lbl):
+        rest = norm_p[len(norm_lbl):]
+        if not rest or (not rest[0].isalnum() and not (rest[0] == "." and len(rest) > 1 and rest[1].isdigit())):
+            return True
+    return False
+
+
+def _is_theorem_heading_only(blk: Block) -> bool:
+    if blk.kind != "theorem":
+        return False
+    rem = strip_theorem_label(blk.label_title or "", blk.text).strip().rstrip(".．:：。")
+    if not rem:
+        return True
+    if (rem.startswith("（") and rem.endswith("）")) or (rem.startswith("(") and rem.endswith(")")):
+        open_c, close_c = rem[0], rem[-1]
+        depth = 0
+        for idx, ch in enumerate(rem):
+            if ch == open_c:
+                depth += 1
+            elif ch == close_c:
+                depth -= 1
+                if depth == 0:
+                    return idx == len(rem) - 1
+    return False
 
 
 def _load_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+TABLE_TSV_RE = re.compile(r"^table(?:-|(?=\d))(.+)$")
+
+
+def list_table_tsvs(directory: Path) -> list[Path]:
+    """`table-<k>.tsv` and the legacy hyphenless `table<k>.tsv`."""
+    return sorted(p for p in directory.glob("table*.tsv") if TABLE_TSV_RE.match(p.stem))
+
+
+def table_key(stem: str) -> str:
+    m = TABLE_TSV_RE.match(stem)
+    return m.group(1) if m else stem
 
 
 def is_reference_stem(stem: str, verbatim_stems: set[str]) -> bool:
@@ -139,7 +307,7 @@ def _unwrap_math_dict(data: Any, wrapper_key: str) -> dict[str, str]:
         data = data[wrapper_key]
     if not isinstance(data, dict):
         return {}
-    skip = {"unresolved", "not_tags", "image_tags", "notes", "meta", "version"}
+    skip = {"unresolved", "not_tags", "image_tags", "notes", "meta", "version", "row_tags"}
     out: dict[str, str] = {}
     for k, v in data.items():
         if k in skip:
@@ -150,21 +318,6 @@ def _unwrap_math_dict(data: Any, wrapper_key: str) -> dict[str, str]:
                 body = body[1:-1].strip()
             out[str(k)] = body
     return out
-
-
-def _looks_like_currency_span(inner: str) -> bool:
-    """Distinguish `$10 ... $20` prose between two currency amounts from real LaTeX math."""
-    s = inner.strip()
-    if not s:
-        return True
-    # Pure number or unit after $: e.g. $5 or $10M (though usually single $ doesn't close unless 2 amounts exist)
-    if re.match(r"^\d+(?:,\d{3})*(?:\.\d+)?\s*(?:million|billion|M|k|USD|HKD)?\b", s, re.I):
-        # If followed by natural language prose words without math operators, it's a currency pair "$5 and $10"
-        words = re.findall(r"[A-Za-z]{3,}", re.sub(r"\\[A-Za-z]+", " ", s))
-        has_math_op = any(op in s for op in ("=", "_", "^", "\\", "<", ">", "≤", "≥", "+", "−"))
-        if (words or re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", s)) and not has_math_op:
-            return True
-    return False
 
 
 def _absorb_legacy_math(
@@ -204,14 +357,8 @@ def _absorb_legacy_math(
 
     out = LEGACY_DISPLAY_MATH_RE.sub(repl_disp, out)
 
-    # 3. Standard inline $...$ (excluding currency spans)
-    def repl_dollar(m: re.Match) -> str:
-        inner = m.group(1)
-        if _looks_like_currency_span(inner):
-            return m.group(0)
-        return reg_im(inner)
-
-    out = LEGACY_DOLLAR_MATH_RE.sub(repl_dollar, out)
+    # 3. Standard inline $...$ (same scanner as table cells; a span never crosses a line)
+    out = "\n".join(sub_cell_math_spans(line, lambda m: reg_im(m.group(0)[1:-1])) for line in out.split("\n"))
     return out
 
 
@@ -246,7 +393,7 @@ def _parse_status_fields(status_path: Path) -> dict[str, str]:
     info: dict[str, str] = {}
     if not status_path.is_file():
         return info
-    for line in status_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in status_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
         m = re.match(r"^([a-zA-Z0-9_]+):\s*(.+)$", line.strip())
         if m:
             info[m.group(1).lower()] = m.group(2).strip()
@@ -294,10 +441,20 @@ def _extract_bib_fields(citation: str, status_info: dict[str, str], paper_id: st
     return authors_clean, year, doi_clean, arxiv_id, title_en
 
 
+def _first_text(item: dict, *keys: str) -> str:
+    for key in keys:
+        value = item.get(key)
+        if isinstance(value, list):
+            value = value[0] if value else ""
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
 def _load_symbols(root: Path, glossary_path: Path) -> list[SymbolEntry]:
     entries: list[SymbolEntry] = []
     seen: set[str] = set()
-    sym_path = root / "rebuild/symbols.json"
+    sym_path = PaperLayout(root).symbols_json
     glossary_map: dict[str, str] = {}
     if glossary_path.is_file():
         try:
@@ -332,21 +489,22 @@ def _load_symbols(root: Path, glossary_path: Path) -> list[SymbolEntry]:
     if sym_path.is_file():
         try:
             sdata = _load_json(sym_path)
-            items = sdata.get("items", sdata) if isinstance(sdata, dict) else sdata
-            if isinstance(items, list):
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    tex = str(item.get("latex") or item.get("symbol") or "").strip()
-                    if not tex or tex in seen:
-                        continue
-                    desc_ja = str(item.get("ja") or item.get("meaning_ja") or "").strip()
-                    desc_en = str(item.get("source") or item.get("meaning") or item.get("description") or "").strip()
-                    if not desc_ja and desc_en:
-                        desc_ja = glossary_map.get(desc_en.lower(), desc_en)
-                    page = item.get("page") if isinstance(item.get("page"), int) else None
-                    entries.append(SymbolEntry(latex=tex, description_ja=desc_ja, description_en=desc_en, page=page))
-                    seen.add(tex)
+            items = (sdata.get("items") or sdata.get("symbols")) if isinstance(sdata, dict) else sdata
+            if isinstance(items, dict):
+                items = [{**v, "tex": k} if isinstance(v, dict) else {"tex": k, "meaning": v} for k, v in items.items()]
+            for item in items if isinstance(items, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                tex = str(item.get("latex") or item.get("tex") or item.get("symbol") or "").strip()
+                if not tex or tex in seen:
+                    continue
+                desc_ja = _first_text(item, "ja", "definition_ja", "meaning_ja")
+                desc_en = _first_text(item, "source", "definition_en", "meaning_en", "meaning", "definition", "description")
+                if not desc_ja and desc_en:
+                    desc_ja = glossary_map.get(desc_en.lower(), desc_en)
+                page = item.get("page") if isinstance(item.get("page"), int) else None
+                entries.append(SymbolEntry(latex=tex, description_ja=desc_ja, description_en=desc_en, page=page))
+                seen.add(tex)
         except Exception:
             pass
     return entries
@@ -397,14 +555,20 @@ def _classify_paragraph(
                               level=int(structure_hint.get("level", 2)),
                               part_stem=part_stem, para_index=para_idx)]
         if h_kind == "theorem":
+            hint_lbl = str(structure_hint.get("label") or "命題")
+            thm_m = THEOREM_JA.match(para.strip())
+            if thm_m:
+                para_lbl = (thm_m.group(1) + (" " + thm_m.group(2) if thm_m.group(2) else "")).strip()
+                if _norm_thm_label(para_lbl) != _norm_thm_label(hint_lbl):
+                    hint_lbl = para_lbl
             return [Block(kind="theorem", text=para.strip(),
-                          label_title=str(structure_hint.get("label") or "命題"),
+                          label_title=hint_lbl,
                           part_stem=part_stem, para_index=para_idx)]
         if h_kind == "proof":
             return [Block(kind="proof", text=para.strip(), label_title="証明",
                           part_stem=part_stem, para_index=para_idx)]
         if h_kind == "caption":
-            return [Block(kind="caption", text=para.strip(),
+            return [Block(kind="caption", text=normalize_caption_label(para.strip()),
                           asset_key=structure_hint.get("asset_key"),
                           part_stem=part_stem, para_index=para_idx)]
         if h_kind == "footnote":
@@ -437,7 +601,7 @@ def _classify_paragraph(
 
     cap_m = CAPTION_JA.match(para.strip())
     if cap_m and len(para.strip()) < 450:
-        return [Block(kind="caption", text=para.strip(), asset_key=cap_m.group(1),
+        return [Block(kind="caption", text=normalize_caption_label(para.strip()), asset_key=cap_m.group(1),
                       part_stem=part_stem, para_index=para_idx)]
 
     thm_m = THEOREM_JA.match(para.strip())
@@ -473,6 +637,103 @@ def _classify_paragraph(
     return [Block(kind="paragraph", text=para.strip(), part_stem=part_stem, para_index=para_idx)]
 
 
+def strip_theorem_label(title: str, body: str) -> str:
+    """Drop a leading copy of the block title (`補題 1.` under a `補題 1` heading)."""
+    label = r"\s*".join(re.escape(c) for c in title if not c.isspace())
+    if not label:
+        return body
+    m = re.match(rf"\s*{label}(?![A-Za-z0-9]|[.．]\d)"
+                 r"(?:\s*[.．:：。]\s*|(?=\s*[（(])|[ \t　]*\n\s*|\s+(?![\sのはをがにでとも、，])|\s*$)", body)
+    return body[m.end():].lstrip() if m else body
+
+
+def strip_abstract_label(text: str) -> str:
+    """Drop `要旨—` / `Abstract—` at the start of the abstract; the renderers print their own heading."""
+    return re.sub(r"^\s*(?:要旨|要約|アブストラクト|Abstract)\s*[—―–\-:：]+\s*", "", text, flags=re.I)
+
+
+def abbreviation_entries(root: Path) -> list[tuple[str, str]]:
+    """(English / abbreviation, Japanese) rows from `rebuild/glossary.json` for the reader-facing list."""
+    from auto_glossary import is_acronym  # auto_glossary imports this module
+    try:
+        data = _load_json(Path(root) / "rebuild/glossary.json")
+    except (OSError, ValueError):
+        return []
+    terms = data.get("terms", []) if isinstance(data, dict) else data
+    if isinstance(terms, dict):
+        terms = [{**v, "en": k} if isinstance(v, dict) else {"en": k, "ja": v} for k, v in terms.items()]
+    rows: dict[str, str] = {}
+    for item in terms if isinstance(terms, list) else []:
+        if not isinstance(item, dict) or not item.get("en"):
+            continue
+        en = str(item["en"]).strip()
+        if not (is_acronym(en) or any(item.get(k) for k in ("abbr", "label_ja", "expansion_en"))
+                or re.search(r"\([A-Z]{2,8}s?\)", en)):
+            continue
+        ja = _first_text(item, "label_ja", "ja")
+        expansion = _first_text(item, "expansion_en")
+        if expansion and expansion.lower() != en.lower():
+            en = f"{en} ({expansion})"
+        if ja and ja.strip().lower() != en.lower():
+            rows.setdefault(en, ja)
+    return sorted(rows.items(), key=lambda kv: kv[0].lower())
+
+
+def auditable_hashes(input_hashes: dict[str, str]) -> dict[str, str]:
+    """Inputs bound by the translation audit stamp (`meta/audit.json`)."""
+    return {
+        k: v
+        for k, v in input_hashes.items()
+        if k.startswith(("sections/", "ja/parts/", "rebuild/tables/table", "rebuild/tables-ja/table", "figures/"))
+        or k in ("rebuild/equations.json", "rebuild/inline-math.json", "rebuild/macros.tex",
+                 "meta/page_map.json", "meta/structure.json")
+    }
+
+
+def math_audit_hashes(root: Path) -> dict[str, str]:
+    """Files bound by the math audit stamp (`meta/math_audit.json`)."""
+    lay = PaperLayout(root)
+    files = [lay.equations_json, lay.inline_math_json, lay.macros_tex, *sorted(lay.sections.glob("*.txt")),
+             *sorted(lay.tables.glob("*.tsv")), *sorted(lay.tables_ja.glob("*.tsv"))]
+    out = {f.relative_to(root).as_posix(): sha256_file(f) for f in files if f.is_file()}
+    pdf = find_source_pdf(root)
+    if pdf:
+        out["source_pdf"] = sha256_file(pdf)
+    return out
+
+
+def math_stamp_valid(root: Path) -> bool:
+    path = root / "meta/math_audit.json"
+    if not path.is_file():
+        return False
+    try:
+        data = _load_json(path)
+        current = math_audit_hashes(root)
+        return data.get("passed") is True and "source_pdf" in current and data.get("hashes") == current
+    except Exception:
+        return False
+
+
+def is_tex_source(root: Path) -> bool:
+    path = root / "meta/structure.json"
+    try:
+        return path.is_file() and _load_json(path).get("source") == "tex"
+    except Exception:
+        return False
+
+
+UNCONVERTED_RE = re.compile(
+    r"\\(?:begin|end)(?=\{?[A-Z])|\\(?:makecell|includegraphics)(?![A-Za-z])|\\penalty\s*-?\d|\(\?\)"
+    r"|\\(?:eqref|ref|Cref|cref|autoref)\*?\{[^{}]*\}"
+)
+
+
+def has_unconverted_tokens(root: Path) -> bool:
+    files = [*(root / "ja/parts").glob("*.ja.txt"), *(root / "rebuild/tables-ja").glob("*.tsv"),
+             *(root / "sections").glob("*.txt")]
+    return any(UNCONVERTED_RE.search(f.read_text(encoding="utf-8-sig", errors="replace")) for f in files)
+
+
 def load_paper_document(paper_root: Path) -> PaperDocument:
     root = paper_root.resolve()
     paper_id = root.name
@@ -481,7 +742,7 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
     def track(rel: str) -> Path:
         p = root / rel
         if p.is_file():
-            input_hashes[rel] = _sha256_bytes(p.read_bytes())
+            input_hashes[rel] = sha256_file(p)
         return p
 
     status_info = _parse_status_fields(track("rebuild/STATUS.md"))
@@ -495,20 +756,35 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
     title_ja = re.sub(r"^[A-Za-zÀ-ÿ][^\n]*?\((?:19|20)\d{2}[a-z]?\)\s*", "", raw_hub_title).strip() or raw_hub_title
     authors, year, doi, arxiv_id, title_en = _extract_bib_fields(citation, status_info, paper_id)
 
-    source_pdf: Path | None = None
-    src_txt = track("SOURCE.txt")
-    if src_txt.is_file():
-        for line in src_txt.read_text(encoding="utf-8", errors="replace").splitlines():
-            s = line.strip()
-            if s and not s.startswith("#"):
-                cand = Path(s).expanduser()
-                if cand.is_absolute() or "/" in s:
-                    source_pdf = cand
-                    break
+    title_en = str(hub.get("title_en") or "").strip() or title_en
 
+    track("SOURCE.txt")
+    source_pdf = find_source_pdf(root)
+
+    track("rebuild/macros.tex")
+    track("meta/math_audit.json")
     eq_path = track("rebuild/equations.json")
     im_path = track("rebuild/inline-math.json")
-    equations = _unwrap_math_dict(_load_json(eq_path), "equations") if eq_path.is_file() else {}
+    eq_raw = _load_json(eq_path) if eq_path.is_file() else {}
+    equations = _unwrap_math_dict(eq_raw, "equations") if eq_path.is_file() else {}
+    equation_row_tags: dict[str, list[str]] = {}
+    if isinstance(eq_raw, dict) and isinstance(eq_raw.get("row_tags"), dict):
+        for k, v in eq_raw["row_tags"].items():
+            if isinstance(v, list):
+                equation_row_tags[str(k)] = [str(x) for x in v]
+    for k, eq_tex in equations.items():
+        if k in equation_row_tags:
+            continue
+        a, sep, b = k.partition("-")
+        if sep and a.isdigit() and b.isdigit() and int(b) >= int(a):
+            unwrapped = unwrap_outer_multirow(eq_tex)
+            if unwrapped is not None:
+                _, rows = unwrapped
+                n_nums = int(b) - int(a) + 1
+                if len(rows) == n_nums:
+                    equation_row_tags[k] = [str(n) for n in range(int(a), int(b) + 1)]
+                elif len(rows) == n_nums + 1 and rows and _MODEL_LABEL_ROW_RE.fullmatch(rows[0].strip()):
+                    equation_row_tags[k] = [""] + [str(n) for n in range(int(a), int(b) + 1)]
     inline_math = _unwrap_math_dict(_load_json(im_path), "inline") if im_path.is_file() else {}
     im_reverse: dict[str, str] = {v: k for k, v in inline_math.items()}
 
@@ -517,23 +793,28 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
     manifest_path = track("rebuild/tables/manifest.json")
     manifest_raw = _load_json(manifest_path) if manifest_path.is_file() else {}
     manifest_tables = manifest_raw.get("tables", manifest_raw) if isinstance(manifest_raw, dict) else {}
-    table_keys = set(k.removeprefix("table-") for k in manifest_tables.keys())
-    for tsv in sorted((root / "rebuild/tables-ja").glob("table-*.tsv")):
-        table_keys.add(tsv.stem.removeprefix("table-"))
+    table_keys = set(table_key(k) for k in manifest_tables.keys())
+    table_files: dict[str, str] = {}
+    for sub in ("rebuild/tables", "rebuild/tables-ja"):
+        for tsv in list_table_tsvs(root / sub):
+            if sub.endswith("-ja"):
+                table_keys.add(table_key(tsv.stem))
+            table_files[table_key(tsv.stem)] = tsv.name
     for key in sorted(table_keys):
-        ja_p = track(f"rebuild/tables-ja/table-{key}.tsv")
-        en_p = track(f"rebuild/tables/table-{key}.tsv")
+        fname = table_files.get(key, f"table-{key}.tsv")
+        ja_p = track(f"rebuild/tables-ja/{fname}")
+        en_p = track(f"rebuild/tables/{fname}")
         rows_ja: list[list[str]] = []
         rows_en: list[list[str]] = []
         src_p = ja_p if ja_p.is_file() else (en_p if en_p.is_file() else None)
         if src_p is not None:
-            raw_rows = list(csv.reader(io.StringIO(src_p.read_text(encoding="utf-8")), delimiter="\t"))
+            raw_rows = list(csv.reader(io.StringIO(src_p.read_text(encoding="utf-8-sig")), delimiter="\t"))
             rows_ja = [
                 [_absorb_legacy_math(cell, equations, inline_math, im_reverse) for cell in row]
                 for row in raw_rows
             ]
         if en_p.is_file():
-            rows_en = [list(r) for r in csv.reader(io.StringIO(en_p.read_text(encoding="utf-8")), delimiter="\t")]
+            rows_en = [list(r) for r in csv.reader(io.StringIO(en_p.read_text(encoding="utf-8-sig")), delimiter="\t")]
         entry = manifest_tables.get(f"table-{key}", manifest_tables.get(key, {}))
         img = entry.get("image") if isinstance(entry, dict) else None
         if rows_ja:
@@ -551,7 +832,7 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
                 continue
             key = m_fig.group(1)
             rel = fp.relative_to(root).as_posix()
-            input_hashes[rel] = _sha256_bytes(fp.read_bytes())
+            input_hashes[rel] = sha256_file(fp)
             figures.setdefault(key, FigureData(key=key, rel_path=rel, abs_path=fp))
 
     struct_path = track("meta/structure.json")
@@ -587,6 +868,7 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
     observed_backends: list[str] = []
     observed_models: list[str] = []
     has_unaudited_v2_meta = False
+    has_v2_meta = False
 
     FRONT_NOISE_RE = re.compile(
         r"^(?:責任著者|Corresponding author|メールアドレス|E-?mail|https?://doi\.org/|"
@@ -617,12 +899,13 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
                         observed_backends.append(b_name)
                     if m_name:
                         observed_models.append(m_name)
+                    has_v2_meta = has_v2_meta or mdata.get("version") == 2
                     if mdata.get("version") == 2 and mdata.get("result") != "manual":
                         has_unaudited_v2_meta = True
                 except Exception:
                     pass
 
-            raw_text = ja_path.read_text(encoding="utf-8")
+            raw_text = ja_path.read_text(encoding="utf-8-sig")
 
             if is_reference_stem(stem, verbatim_stems):
                 ref_paras = [c.strip() for c in re.split(r"\n\s*\n", raw_text.strip()) if c.strip()]
@@ -635,8 +918,33 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
             norm_text = _absorb_legacy_math(raw_text, equations, inline_math, im_reverse)
             paras = _split_paragraphs_and_markers(norm_text)
 
+            # Detect shifted structure.json theorem hints in this stem before classifying
+            stem_shifted = False
+            dropped_thm_indices: set[int] = set()
+            for idx, p in enumerate(paras, 1):
+                h = structure_map.get(f"{stem}:{idx}")
+                if not h or h.get("kind") != "theorem":
+                    continue
+                lbl = str(h.get("label") or "").strip()
+                if not lbl:
+                    continue
+                thm_m = THEOREM_JA.match(p.strip())
+                if thm_m:
+                    p_lbl = (thm_m.group(1) + (" " + thm_m.group(2) if thm_m.group(2) else "")).strip()
+                    if _norm_thm_label(p_lbl) != _norm_thm_label(lbl):
+                        dropped_thm_indices.add(idx)
+                        if any(_para_starts_with_label(paras[j], lbl) for j in range(len(paras)) if j != idx - 1):
+                            stem_shifted = True
+                elif any(_para_starts_with_label(paras[j], lbl) for j in range(len(paras)) if j != idx - 1):
+                    stem_shifted = True
+                    dropped_thm_indices.add(idx)
+
             for idx, p in enumerate(paras, 1):
                 hint = structure_map.get(f"{stem}:{idx}")
+                if idx in dropped_thm_indices:
+                    hint = None
+                elif stem_shifted and hint and hint.get("kind") == "heading":
+                    hint = None
                 classified = _classify_paragraph(p, stem, idx, hint)
                 for blk in classified:
                     if blk.kind == "footnote" and blk.footnote_num:
@@ -650,6 +958,8 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
         front_candidates: list[Block] = []
         body_candidates: list[Block] = []
         for blk in group_blocks:
+            if blk.kind == "footnote":
+                continue
             ps_low = blk.part_stem.lower()
             stem_is_front = group_is_front_only or ps_low.startswith("00-") or "abstract" in ps_low or "front-matter" in ps_low
             if stem_is_front:
@@ -671,6 +981,7 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
                     continue
                 if blk.kind == "heading" and txt_s in ("要旨", "概要", "Abstract", "表題・要旨"):
                     continue
+                txt_no_fn = re.sub(r"(?:\[\^?\d+\])+$", "", txt_s).rstrip()
                 is_front_meta = (
                     "front-matter" in blk.part_stem
                     or FRONT_NOISE_RE.match(txt_s) is not None
@@ -678,8 +989,8 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
                     or (len(txt_s) < 120 and txt_s == title_ja)
                     or (len(txt_s) < 140 and title_en and title_en[:25].lower() in txt_s.lower())
                     or (
-                        len(txt_s) < 120
-                        and not txt_s.endswith(("。", "．", "."))
+                        len(txt_no_fn) < 120
+                        and not txt_no_fn.endswith(("。", "．", "."))
                         and not txt_s.startswith(("キーワード", "Keywords", "JEL"))
                     )
                 )
@@ -707,7 +1018,7 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
             if t_img and not (root / t_img).is_file():
                 missing_assets.append(f"TABLE_IMAGE:{blk.asset_key}:{t_img}")
 
-    # Link adjacent captions to figures/tables
+    # Link adjacent captions to figures/tables and merge heading-only theorems with their body
     merged_body: list[Block] = []
     i = 0
     while i < len(body_blocks):
@@ -715,30 +1026,56 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
         nxt = body_blocks[i + 1] if i + 1 < len(body_blocks) else None
         if cur.kind == "caption" and nxt and nxt.kind in ("figure", "table"):
             if nxt.kind == "figure" and nxt.asset_key in figures and not figures[nxt.asset_key].caption:
-                figures[nxt.asset_key].caption = cur.text
+                figures[nxt.asset_key].caption = normalize_caption_label(cur.text)
                 merged_body.append(nxt)
                 i += 2
                 continue
             if nxt.kind == "table" and nxt.asset_key in tables and not tables[nxt.asset_key].caption:
-                tables[nxt.asset_key].caption = cur.text
+                tables[nxt.asset_key].caption = normalize_caption_label(cur.text)
                 merged_body.append(nxt)
                 i += 2
                 continue
         if cur.kind in ("figure", "table") and nxt and nxt.kind == "caption":
             if cur.kind == "figure" and cur.asset_key in figures and not figures[cur.asset_key].caption:
-                figures[cur.asset_key].caption = nxt.text
+                figures[cur.asset_key].caption = normalize_caption_label(nxt.text)
                 merged_body.append(cur)
                 i += 2
                 continue
             if cur.kind == "table" and cur.asset_key in tables and not tables[cur.asset_key].caption:
-                tables[cur.asset_key].caption = nxt.text
+                tables[cur.asset_key].caption = normalize_caption_label(nxt.text)
                 merged_body.append(cur)
                 i += 2
                 continue
+        if cur.kind == "theorem" and _is_theorem_heading_only(cur) and nxt and nxt.kind == "paragraph":
+            merged_body.append(
+                Block(
+                    kind=cur.kind,
+                    text=cur.text.rstrip() + "\n" + nxt.text.lstrip(),
+                    level=cur.level,
+                    eq_num=cur.eq_num,
+                    asset_key=cur.asset_key,
+                    footnote_num=cur.footnote_num,
+                    label_title=cur.label_title,
+                    part_stem=cur.part_stem,
+                    para_index=cur.para_index,
+                )
+            )
+            i += 2
+            continue
         merged_body.append(cur)
         i += 1
 
     symbols = _load_symbols(root, track("rebuild/glossary.json"))
+
+    def inline_text(text: str) -> str:  # symbol meanings may carry ⟦IM:k⟧ placeholders
+        def math(m: re.Match) -> str:  # a bare `|` would split the Markdown symbol table
+            tex = inline_math.get(m.group(1))
+            return "$" + re.sub(r"(?<!\\)\|", r"\\vert ", tex) + "$" if tex else m.group(1)
+
+        return IM_RE.sub(math, text)
+
+    for sym in symbols:
+        sym.description_ja, sym.description_en = inline_text(sym.description_ja), inline_text(sym.description_en)
 
     # Resolve backend, model, and honest reader_trust (C2 & M7)
     status_backend = _clean_token(status_info.get("backend", ""))
@@ -763,31 +1100,74 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
     # A7: Hash-verified audit stamp (`meta/audit.json`) guarantees `high` trust auto-invalidates on any edit
     audit_json_path = root / "meta/audit.json"
     audit_stamp_valid = False
+    ai_stamp_valid = False
     if audit_json_path.is_file():
         try:
             adata = _load_json(audit_json_path)
-            recorded_hashes = adata.get("hashes", {})
-            current_auditable = {
-                k: v
-                for k, v in input_hashes.items()
-                if k.startswith(("sections/", "ja/parts/", "rebuild/tables/table-", "rebuild/tables-ja/table-", "figures/"))
-                or k in ("rebuild/equations.json", "rebuild/inline-math.json", "meta/page_map.json", "meta/structure.json")
-            }
-            if isinstance(recorded_hashes, dict) and recorded_hashes and current_auditable:
-                audit_stamp_valid = (recorded_hashes == current_auditable)
+            current_auditable = auditable_hashes(input_hashes)
+            full = bool(current_auditable) and adata.get("hashes") == current_auditable
+            ai_only = bool(current_auditable) and adata.get("ai_checked_hashes") == current_auditable
+            if adata.get("trust_level") == "ai_checked":
+                ai_stamp_valid = full or ai_only
+            else:
+                audit_stamp_valid = full
+                ai_stamp_valid = ai_only and not full
         except Exception:
-            audit_stamp_valid = False
+            audit_stamp_valid = ai_stamp_valid = False
+
+    # `high` needs both audits for PDF-derived text (OCR can corrupt math that the translation audit
+    # never compares with the page). TeX-derived math is exact, so clean output is enough there.
+    math_ok = math_stamp_valid(root)
+    if audit_stamp_valid:
+        if is_tex_source(root):
+            if not math_ok and has_unconverted_tokens(root):
+                audit_stamp_valid = False
+        elif not math_ok:
+            audit_stamp_valid, ai_stamp_valid = False, True
+    elif math_ok and not is_tex_source(root):
+        ai_stamp_valid = True  # a stale translation stamp does not undo a valid math audit
 
     raw_trust = _clean_token(status_info.get("reader_trust", "machine_checked"))
     if audit_stamp_valid:
         reader_trust = "high"
         audit_level = "full"
+    elif ai_stamp_valid:
+        reader_trust = "ai_checked"
+        audit_level = "ai_checked"
     elif audit_json_path.is_file() or has_unaudited_v2_meta:
         reader_trust = "machine_checked"
         audit_level = "machine_checked"
     else:
         reader_trust = raw_trust or "machine_checked"
         audit_level = "full" if reader_trust == "high" else _clean_token(status_info.get("audit_level", reader_trust))
+        if status_info.get("reader_trust") and not has_v2_meta:
+            audit_level = "legacy_v1"
+
+    if audit_level == "full":
+        prose_trust = "verified"
+    elif audit_json_path.is_file():
+        try:
+            adata = _load_json(audit_json_path)
+            current = auditable_hashes(input_hashes)
+            matches = bool(current) and current in (adata.get("hashes"), adata.get("ai_checked_hashes"))
+        except Exception:
+            matches = False
+        if not matches:
+            prose_trust = "stale"
+        else:  # a full stamp stays "verified" even when unaudited math caps reader_trust
+            prose_trust = "ai_checked" if adata.get("trust_level") == "ai_checked" or "hashes" not in adata else "verified"
+    else:
+        prose_trust = "legacy" if audit_level == "legacy_v1" else "unverified"
+    if prose_trust == "stale":  # text changed after its audit: a math audit alone cannot vouch for it
+        reader_trust = audit_level = "machine_checked"
+    elif reader_trust == "ai_checked" and not audit_json_path.is_file():
+        audit_level = "math_only"
+    if math_ok:
+        math_trust = "verified"
+    elif is_tex_source(root) and not has_unconverted_tokens(root):
+        math_trust = "tex_source"
+    else:
+        math_trust = "stale" if (root / "meta/math_audit.json").is_file() else "unverified"
 
     return PaperDocument(
         paper_id=paper_id,
@@ -817,4 +1197,7 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
         missing_assets=missing_assets,
         unreferenced_parts=unreferenced_parts,
         input_hashes=input_hashes,
+        prose_trust=prose_trust,
+        math_trust=math_trust,
+        equation_row_tags=equation_row_tags,
     )

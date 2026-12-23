@@ -10,35 +10,128 @@ import re
 
 import pymupdf as fitz
 
+from arxiv_tex_ingest import collect_macros, strip_comments
+
+from auto_glossary import apply_source_typos, load_glossary_data, term_matches, term_pattern
+from common import (INLINE_DOLLAR_RE, extract_cell_math_spans, find_source_pdf,
+                    strip_cell_math_spans, strip_digit_commas)
 from paper_ir import is_reference_stem, load_paper_document
 from render_latex import render_latex_document
 from render_obsidian import render_obsidian_markdown
 
 
 PLACEHOLDER_RE = re.compile(r"⟦(?:EQ|IM|TABLE|FIG):[A-Za-z0-9._-]+⟧")
-INLINE_DOLLAR_RE = re.compile(r"\$(?!\s)(?:\\.|[^$\\])+(?<!\s)\$")
 # ASCII alphanumeric boundary so Japanese `2021年` matches cleanly (fixes A6)
 
 
-def _is_math_dollar_span(match: re.Match) -> bool:
-    inner = match.group(0)[1:-1]
-    if not inner or inner[0] in "/0123456789":
-        if not re.search(r"\\|[=<>^_±×÷−]", inner):
-            return False
-        if inner.startswith("/"):
-            return False
-    return True
-
-
-def _extract_cell_math_spans(text: str) -> list[str]:
-    return [m.group(0) for m in INLINE_DOLLAR_RE.finditer(text) if _is_math_dollar_span(m)]
-
-
-def _strip_cell_math_spans(text: str) -> str:
-    return INLINE_DOLLAR_RE.sub(lambda m: "" if _is_math_dollar_span(m) else m.group(0), text)
+RAW_TEX_RE = re.compile(
+    r"\\(?:begin|end)\{(?:figure|table|tabular[xy]?)\*?\}|\\(?:begin|end)\{[A-Z][A-Za-z]*\*?\}"
+    r"|\\(?:begin|end)(?=[A-Z])[A-Za-z]+|\\includegraphics(?![A-Za-z])|\\makecell(?![A-Za-z])|\\penalty\s*-?\d+|\(\?\)"
+    r"|\\(?:eqref|ref|Cref|cref|autoref|cite[a-z]*)\*?\{[^{}]*\}"
+)
+# Leftovers that must not survive even in verbatim reference lists.
+REF_LEAK_RE = re.compile(r"\\(?:begin|end)(?=[A-Z])[A-Za-z]+|\\makecell(?![A-Za-z])|\\penalty\s*-?\d+|\(\?\)")
 YEAR_RE = re.compile(r"(?<![0-9A-Za-z])(?:19|20)\d{2}[a-z]?(?![0-9A-Za-z])")
 NUM_RE = re.compile(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?![A-Za-z0-9_])")
 MATH_DAMAGE_RE = re.compile(r"\\tilde\{\s*\}|\\hat\{\s*\}|\\bar\{\s*\}|\\frac\{\s*,|⟦MC:")
+JA_CHAR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+_THM_KIND_CANON = {"注釈": "注", "備考": "注"}
+_NUMBERED_THM_HEAD_RE = re.compile(
+    r"^(定理|命題|補題|系|仮定|定義|注釈|備考|注|例|主張|事実|予想|仮説|性質|条件|観察)\s*"
+    r"((?:[A-Z][.．-]?)?\d+(?:[.．-]\d+)*[a-z]?)(?![A-Za-z0-9]|[.．]\d)"
+    r"(?:[.．:：](?!\d)|[（(]|\s*$|[\s　]+(?!(?:は|が|に|で|を|と|の|も|や|より|から|では|において|および|及び|または|、|，)))"
+)
+_LABEL_THM_RE = re.compile(
+    r"^(定理|命題|補題|系|仮定|定義|注釈|備考|注|例|主張|事実|予想|仮説|性質|条件|観察)\s*"
+    r"((?:[A-Z][.．-]?)?\d+(?:[.．-]\d+)*[a-z]?)?$"
+)
+
+
+def _norm_thm_pair(kind: str, num: str) -> tuple[str, str]:
+    return _THM_KIND_CANON.get(kind, kind), num.replace("．", ".").strip()
+
+
+def _theorem_label_conflicts(label: str, jp: str) -> bool:
+    """True when `jp` begins with a numbered theorem heading that disagrees with `structure.json`'s `label`."""
+    m_jp = _NUMBERED_THM_HEAD_RE.match(jp.strip())
+    if not m_jp:
+        return False
+    jp_pair = _norm_thm_pair(m_jp.group(1), m_jp.group(2))
+    clean_lbl = label.strip().rstrip(".．:：")
+    m_lbl = _LABEL_THM_RE.match(clean_lbl)
+    if not m_lbl:
+        norm_lbl = re.sub(r"\s+", "", clean_lbl.replace("．", "."))
+        return norm_lbl != f"{m_jp.group(1)}{jp_pair[1]}"
+    return _norm_thm_pair(m_lbl.group(1), m_lbl.group(2) or "") != jp_pair
+
+
+CHINESE_TERMS = ("排隊", "擁堵", "瓶頸", "魯棒", "隨機")
+# Joyo / JIS X 0213 forms that are legitimate Japanese but absent from CP932.
+JA_NON_CP932 = frozenset("剝頰塡")
+RELATION_RE = re.compile(r"[=<>]|\\(?:le|ge|leq|geq|neq|ne|in)(?![A-Za-z])")
+
+
+def _drop_comma_only(missing, en_text: str, ja_text: str):
+    """Drop stored `missing_numeric_literals` that differ only by thousands separators (`3,000` / `3000`)."""
+    if not isinstance(missing, (dict, list)):
+        return missing
+    en, ja = (Counter(NUM_RE.findall(strip_digit_commas(PLACEHOLDER_RE.sub("", t)))) for t in (en_text, ja_text))
+
+    def comma_only(token) -> bool:
+        key = str(token).replace(",", "").lstrip("+-−")
+        return en[key] > 0 and ja[key] >= en[key]
+
+    if isinstance(missing, dict):
+        return {k: v for k, v in missing.items() if not comma_only(k)}
+    return [k for k in missing if not comma_only(k)]
+
+
+def find_chinese_leakage(text: str) -> list[str]:
+    plain = INLINE_DOLLAR_RE.sub("", PLACEHOLDER_RE.sub("", text))
+    hits = [w for w in CHINESE_TERMS if w in plain]
+    for ch in plain:
+        if "\u4e00" <= ch <= "\u9fff" and ch not in JA_NON_CP932 and ch not in hits:
+            try:
+                ch.encode("cp932")
+            except UnicodeEncodeError:
+                hits.append(ch)
+    return hits
+
+
+def _split_top_level(tex: str) -> list[str]:
+    tex = re.sub(r"\\[,;:!]", " ", tex)
+    parts, cur, depth = [], "", 0
+    for ch in tex:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch in ",;" and depth <= 0:
+            parts.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    parts.append(cur.strip())
+    return parts
+
+
+FUNC_APPLY_RE = re.compile(
+    r"^(?:[A-Za-z]|\\(?!forall|exists|left|big)[A-Za-z]+)(?:\s*[_^](?:\{[^{}]*\}|\\[A-Za-z]+|[^\s{}]))*'*\s*(?:\\left\s*)?\("
+)
+
+
+def has_relation_comma_run(tex: str) -> bool:
+    """True for `<relation>, f(...)`: a second formula with no relation of its own, likely fused into one token.
+
+    Condition lists (`a = 1, b = 2`), index lists and quantifiers are normal notation and stay quiet.
+    """
+    parts = _split_top_level(tex)
+    first = next(
+        (i for i, p in enumerate(parts) if RELATION_RE.search(p) and not p.startswith(r"\forall")), None
+    )
+    if first is None:
+        return False
+    return any(FUNC_APPLY_RE.match(p) and not RELATION_RE.search(p) for p in parts[first + 1 :])
 
 
 def _split_paras(text: str) -> list[str]:
@@ -46,25 +139,111 @@ def _split_paras(text: str) -> list[str]:
 
 
 def _read_tsv(path: Path) -> list[list[str]]:
-    with path.open("r", encoding="utf-8", newline="") as f:
+    with path.open("r", encoding="utf-8-sig", newline="") as f:
         return [row for row in csv.reader(f, delimiter="\t") if any(c.strip() for c in row)]
+
+
+def _required_ja_covers(term: dict, en_text: str, ja_text: str) -> bool:
+    """True when the required rendering appears at least as often as the English term does.
+
+    Then a `forbid` hit belongs to another English term of the same paragraph (departure rate / departure time).
+    """
+    ja_term = term["ja"]
+    if not ja_term:
+        return False
+    for fb in term["forbid"]:
+        if fb not in ja_term:  # `不効用` must not count as an occurrence of `効用`
+            ja_text = ja_text.replace(fb, "\0")
+    expected = len(term_pattern(term["en"]).findall(en_text))
+    return expected > 0 and ja_text.count(ja_term) >= expected
+
+
+# Symbol debris that legacy OCR leaves where figures and equations were.
+OCR_NOISE_RE = re.compile(
+    r"~|[•■][^\s]*['•■]|[A-Za-z\]\)][:;|^]{1,2}[;:_~\]\)\[\(a-z]|[-=]{3,}\S*[\"'+,]|\S[\"']{2,}[-=]"
+)
+OCR_MIN_HITS, OCR_SCAN_HITS, OCR_MAX_RATE = 5, 15, 0.015
+
+
+def ocr_damage(text: str) -> tuple[int, int, int, int]:
+    """(word-internal hits, English words, symbol-noise tokens, all tokens), ignoring URLs / DOIs / e-mails.
+
+    `!` is not a marker: `di!erent` is a broken ff ligature in an otherwise sound born-digital PDF.
+    """
+    clean = re.sub(r"(?:https?://|www\.|doi:|urn:|arxiv:|mailto:)\S+|\S+@\S+|\S+://\S+", " ", text, flags=re.I)
+    hits = re.findall(r"(?<![A-Za-z])[A-Za-z]{1,8}[:;|][a-z]{2,}", clean)
+    tokens = clean.split()
+    noise = sum(bool(OCR_NOISE_RE.search(t)) for t in tokens)
+    return len(hits), len(re.findall(r"[A-Za-z]{2,}", clean)), noise, len(tokens)
+
+
+def _is_scanned(doc) -> bool:
+    """Most pages are covered by a page-sized raster (so any text is an OCR layer)."""
+    covered = 0
+    for page in doc:
+        for im in page.get_image_info():
+            r = fitz.Rect(im["bbox"]) & page.rect
+            if r.width * r.height >= 0.5 * page.rect.width * page.rect.height:
+                covered += 1
+                break
+    return covered >= 0.5 * len(doc)
+
+
+def pdf_quality_errors(doc, name: str) -> list[str]:
+    """Reject PDFs whose text layer is missing or is damaged OCR (fail before extraction)."""
+    texts = [pg.get_text() for pg in doc]
+    avg_chars = sum(len(t.strip()) for t in texts) / max(1, len(texts))
+    if avg_chars < 40:
+        return [f"PDF text layer too sparse (avg {avg_chars:.1f} chars/page): {name}"]
+    hits, words, noise, tokens = ocr_damage("\n".join(texts))
+    if hits >= OCR_MIN_HITS and hits >= words * OCR_MAX_RATE:
+        return [f"Broken OCR text layer ({hits} damaged words in {words}): {name}"]
+    if noise >= OCR_SCAN_HITS and noise >= tokens * OCR_MAX_RATE and _is_scanned(doc):
+        return [f"Broken OCR text layer in scanned PDF ({noise} noise tokens in {tokens}): {name}"]
+    return []
+
+
+DISPLAY_BLOCK_RE = re.compile(r"\$\$[\s\S]*?\$\$")
+ACRONYM_DEF_RE = re.compile(r"\(([A-Z]{2,8}?)s?\)")
+ROMAN_RE = re.compile(r"[IVX]+")
+
+
+def validate_obsidian_math(md_text: str, macros: dict) -> list[str]:
+    """Inline `$...$` split across lines, and `macros.tex` commands that were left unexpanded in math."""
+    problems: list[str] = []
+    bare = re.sub(r"`[^`\n]*`|\\\$", "¤", md_text)  # `$\$$` must not turn into `$$`
+    display = DISPLAY_BLOCK_RE.findall(bare)
+    inline_only = DISPLAY_BLOCK_RE.sub("", bare)
+    split = [ln.strip()[:60] for ln in inline_only.splitlines() if ln.count("$") % 2]
+    if split:
+        problems.append(f"inline $...$ split across lines or unbalanced ({len(split)}): {split[:3]}")
+    math = "\n".join(display + re.findall(r"\$[^$\n]+\$", inline_only))
+    left = sorted(n for n in macros if re.search(r"\\" + n + r"(?![A-Za-z])", math))
+    if left:
+        problems.append(f"unexpanded macros.tex commands in Markdown math: {left[:8]}")
+    return problems
+
+
+def missing_acronyms(en_text: str, ja_text: str) -> list[str]:
+    """Acronyms defined as `(VOT)` in the source that never appear in the translation."""
+    return sorted(a for a in set(ACRONYM_DEF_RE.findall(en_text)) if not ROMAN_RE.fullmatch(a)
+                  and not re.search(rf"(?<![A-Za-z]){a}s?(?![A-Za-z])", ja_text))
 
 
 def check_pdf_source(paper_dir: Path) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
+    try:
+        structure = json.loads((paper_dir / "meta/structure.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        structure = {}
+    if isinstance(structure, dict) and structure.get("requires_text_layer") is False:
+        return errors, warnings  # OCR adapters do not rely on the PDF text layer
     src_txt = paper_dir / "SOURCE.txt"
     if not src_txt.is_file():
         warnings.append("SOURCE.txt missing")
         return errors, warnings
-    pdf_path: Path | None = None
-    for ln in src_txt.read_text(encoding="utf-8", errors="replace").splitlines():
-        s = ln.strip()
-        if s and not s.startswith("#") and ":" not in s.split("/")[0]:
-            cand = Path(s).expanduser()
-            if cand.is_file():
-                pdf_path = cand
-                break
+    pdf_path = find_source_pdf(paper_dir)
     if pdf_path is None:
         warnings.append("SOURCE.txt does not point to a readable local PDF")
         return errors, warnings
@@ -102,27 +281,32 @@ def verify_paper(paper_dir: Path, strict: bool = False) -> dict:
     for eq_k, eq_v in doc.equations.items():
         if not eq_v.strip():
             errors.append(f"Empty equation LaTeX for ({eq_k})")
-        elif MATH_DAMAGE_RE.search(eq_v):
+            continue
+        if MATH_DAMAGE_RE.search(eq_v):
             errors.append(f"Damaged LaTeX pattern in equation ({eq_k}): {eq_v[:60]}")
+        if JA_CHAR_RE.search(eq_v):
+            errors.append(f"Japanese characters in equation ({eq_k}): {eq_v[:60]}")
     for im_k, im_v in doc.inline_math.items():
         if not im_v.strip():
             errors.append(f"Empty inline math LaTeX for {im_k}")
-        elif MATH_DAMAGE_RE.search(im_v):
+            continue
+        if MATH_DAMAGE_RE.search(im_v):
             errors.append(f"Damaged LaTeX pattern in inline math {im_k}: {im_v[:60]}")
+        if JA_CHAR_RE.search(im_v):
+            errors.append(f"Japanese characters in inline math {im_k}: {im_v[:60]}")
 
     eq_json_path = paper_dir / "rebuild/equations.json"
     if eq_json_path.is_file():
-        raw_eq_json = json.loads(eq_json_path.read_text(encoding="utf-8"))
+        raw_eq_json = json.loads(eq_json_path.read_text(encoding="utf-8-sig"))
         if isinstance(raw_eq_json, dict) and raw_eq_json.get("unresolved"):
             errors.append(f"Unresolved equations remain in equations.json: {raw_eq_json['unresolved']}")
 
+    for im_k, im_v in doc.inline_math.items():
+        if has_relation_comma_run(im_v):
+            warnings.append(f"inline math {im_k}: relation followed by ','/';' and another formula: {im_v[:60]}")
+
     # 2. Glossary rules
-    glossary_terms: list[dict] = []
-    g_path = paper_dir / "rebuild/glossary.json"
-    if g_path.is_file():
-        g_data = json.loads(g_path.read_text(encoding="utf-8"))
-        if isinstance(g_data, dict) and isinstance(g_data.get("terms"), list):
-            glossary_terms = [t for t in g_data["terms"] if isinstance(t, dict)]
+    glossary_terms, source_typos = load_glossary_data(paper_dir / "rebuild/glossary.json")
 
     # 3. Section pair alignment, placeholders, anti-compression, years, glossary, meta numeric warnings
     sec_dir = paper_dir / "sections"
@@ -130,7 +314,7 @@ def verify_paper(paper_dir: Path, strict: bool = False) -> dict:
     pm_path = paper_dir / "meta/page_map.json"
     verbatim_stems: set[str] = set()
     if pm_path.is_file():
-        pm = json.loads(pm_path.read_text(encoding="utf-8"))
+        pm = json.loads(pm_path.read_text(encoding="utf-8-sig"))
         verbatim_stems = set(pm.get("verbatim_parts", []))
 
     checked_pairs = 0
@@ -146,16 +330,16 @@ def verify_paper(paper_dir: Path, strict: bool = False) -> dict:
                 continue
 
             checked_pairs += 1
-            en_txt = en_file.read_text(encoding="utf-8")
-            ja_txt = ja_file.read_text(encoding="utf-8")
+            en_txt = en_file.read_text(encoding="utf-8-sig")
+            ja_txt = ja_file.read_text(encoding="utf-8-sig")
             en_paras = _split_paras(en_txt)
             ja_paras = _split_paras(ja_txt)
 
             meta_p = Path(str(ja_file) + ".meta.json")
             if meta_p.is_file():
                 try:
-                    mdata = json.loads(meta_p.read_text(encoding="utf-8"))
-                    miss_nums = mdata.get("missing_numeric_literals")
+                    mdata = json.loads(meta_p.read_text(encoding="utf-8-sig"))
+                    miss_nums = _drop_comma_only(mdata.get("missing_numeric_literals"), en_txt, ja_txt)
                     if isinstance(miss_nums, dict) and miss_nums:
                         warnings.append(f"{stem}: missing numeric literals in translation: {dict(list(miss_nums.items())[:8])}")
                     elif isinstance(miss_nums, list) and miss_nums:
@@ -210,13 +394,57 @@ def verify_paper(paper_dir: Path, strict: bool = False) -> dict:
                 msg = f"{stem}: citation years in EN missing in JA: {sorted(missing_years)[:6]}"
                 (errors if strict else warnings).append(msg)
 
-            for term in glossary_terms:
-                en_term = str(term.get("en") or "").strip()
-                if not en_term or en_term.lower() not in en_txt.lower():
+            aligned = len(en_paras) == len(ja_paras)
+            units = list(zip(en_paras, ja_paras)) if aligned else [(en_txt, ja_txt)]
+            for u_idx, (en_u, ja_u) in enumerate(units, 1):
+                where = f"{stem}:{u_idx}" if aligned else stem
+                en_norm = apply_source_typos(en_u, source_typos)[0]
+                for term in glossary_terms:
+                    bad = [fb for fb in term["forbid"] if fb in ja_u]
+                    if bad and term_matches(term["en"], en_norm) and not (
+                        aligned and _required_ja_covers(term, en_norm, ja_u)
+                    ):
+                        for fb in bad:
+                            warnings.append(f"{where}: forbidden translation '{fb}' used for '{term['en']}'")
+
+            for acronym in missing_acronyms(en_txt, ja_txt):
+                warnings.append(f"{stem}: acronym ({acronym}) defined in EN never appears in JA")
+
+            for p_idx, jp in enumerate(ja_paras, 1):
+                leaked = find_chinese_leakage(jp)
+                if leaked:
+                    warnings.append(f"chinese_leakage: {stem}:{p_idx}: {leaked[:8]}")
+
+    # 3b. Structure.json theorem label consistency check
+    struct_path = paper_dir / "meta/structure.json"
+    if struct_path.is_file() and ja_dir.is_dir():
+        try:
+            sraw = json.loads(struct_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            sraw = {}
+        struct_paras = sraw.get("paragraphs", {}) if isinstance(sraw, dict) else {}
+        if isinstance(struct_paras, dict):
+            ja_cache: dict[str, list[str]] = {}
+            for key, hint in struct_paras.items():
+                if not isinstance(hint, dict) or hint.get("kind") != "theorem":
                     continue
-                for fb in term.get("forbid", []) or []:
-                    if fb and fb in ja_txt:
-                        warnings.append(f"{stem}: forbidden translation '{fb}' used for '{en_term}'")
+                lbl = str(hint.get("label") or "").strip()
+                if not lbl or ":" not in str(key):
+                    continue
+                stem, idx_s = str(key).rsplit(":", 1)
+                if not idx_s.isdigit():
+                    continue
+                idx = int(idx_s)
+                if stem not in ja_cache:
+                    ja_file = ja_dir / f"{stem}.ja.txt"
+                    ja_cache[stem] = _split_paras(ja_file.read_text(encoding="utf-8-sig")) if ja_file.is_file() else []
+                paras = ja_cache[stem]
+                if 1 <= idx <= len(paras):
+                    jp = paras[idx - 1]
+                    if _theorem_label_conflicts(lbl, jp):
+                        errors.append(
+                            f"{stem}:{idx}: structure.json theorem label '{lbl}' conflicts with paragraph text '{jp[:40]}'"
+                        )
 
     # 4. A2: Asset placement & Table TSV parity (detect unplaced TSVs/figures or orphan captions)
     placed_tables = {b.asset_key for b in doc.body_blocks if b.kind == "table" and b.asset_key}
@@ -243,6 +471,9 @@ def verify_paper(paper_dir: Path, strict: bool = False) -> dict:
                 continue
             r_en = _read_tsv(en_tsv)
             r_ja = _read_tsv(ja_tsv)
+            leaked = find_chinese_leakage("\n".join("\t".join(row) for row in r_ja))
+            if leaked:
+                warnings.append(f"chinese_leakage: {ja_tsv.name}: {leaked[:8]}")
             if len(r_en) != len(r_ja):
                 errors.append(f"{en_tsv.name}: row count mismatch EN={len(r_en)} vs JA={len(r_ja)}")
                 continue
@@ -252,13 +483,13 @@ def verify_paper(paper_dir: Path, strict: bool = False) -> dict:
                     break
                 for c_idx, (ce, cj) in enumerate(zip(row_e, row_j), 1):
                     # Cell-level numeric check so adjacent currency cells (`$/h | 12.5 | $`) never mask numbers
-                    nums_e = Counter(NUM_RE.findall(_strip_cell_math_spans(PLACEHOLDER_RE.sub("", ce))))
-                    nums_j = Counter(NUM_RE.findall(_strip_cell_math_spans(PLACEHOLDER_RE.sub("", cj))))
+                    nums_e = Counter(NUM_RE.findall(strip_digit_commas(strip_cell_math_spans(PLACEHOLDER_RE.sub("", ce)))))
+                    nums_j = Counter(NUM_RE.findall(strip_digit_commas(strip_cell_math_spans(PLACEHOLDER_RE.sub("", cj)))))
                     missing_nums = nums_e - nums_j
                     if missing_nums:
                         warnings.append(f"{en_tsv.name} r{r_idx}c{c_idx}: numbers missing in JA: {dict(missing_nums)}")
-                    em_c = Counter(_extract_cell_math_spans(ce))
-                    jm_c = Counter(_extract_cell_math_spans(cj))
+                    em_c = Counter(extract_cell_math_spans(ce))
+                    jm_c = Counter(extract_cell_math_spans(cj))
                     if em_c != jm_c:
                         errors.append(
                             f"{en_tsv.name} r{r_idx}c{c_idx}: table inline math mismatch "
@@ -272,9 +503,32 @@ def verify_paper(paper_dir: Path, strict: bool = False) -> dict:
                             f"EN={dict(ep_c)} vs JA={dict(jp_c)}"
                         )
 
+    # 4b. Unconverted LaTeX must never reach the reader (references are verbatim and exempt)
+    leak_files = [p for p in sorted((paper_dir / "ja/parts").glob("*.ja.txt"))
+                  if not is_reference_stem(p.name.removesuffix(".ja.txt"), verbatim_stems)]
+    leak_files += sorted((paper_dir / "rebuild/tables-ja").glob("*.tsv"))
+    for path in leak_files:
+        hits = RAW_TEX_RE.findall(strip_cell_math_spans(path.read_text(encoding="utf-8-sig")))
+        if hits:
+            errors.append(f"{path.name}: unconverted LaTeX left in text: {sorted(set(hits))} ({len(hits)})")
+    ref_files = [p for p in sorted((paper_dir / "ja/parts").glob("*.ja.txt")) if p not in leak_files]
+    ref_files += [p for p in sorted((paper_dir / "sections").glob("*.txt"))
+                  if is_reference_stem(p.stem, verbatim_stems)]
+    for path in ref_files:
+        hits = REF_LEAK_RE.findall(path.read_text(encoding="utf-8-sig"))
+        if hits:
+            errors.append(f"{path.name}: unconverted LaTeX left in references: {sorted(set(hits))} ({len(hits)})")
+    for store_name, store in (("equation", doc.equations), ("inline math", doc.inline_math)):
+        bad = [k for k, v in store.items() if "(?)" in v]
+        if bad:
+            errors.append(f"Unresolved reference (?) in {store_name}: {bad[:8]}")
+
     # 5. Render validation
     try:
-        render_obsidian_markdown(doc, has_pdf_ja=True)
+        rendered = render_obsidian_markdown(doc, has_pdf_ja=True)
+        macro_file = paper_dir / "rebuild/macros.tex"
+        macros = collect_macros(strip_comments(macro_file.read_text(encoding="utf-8-sig"))) if macro_file.is_file() else {}
+        errors.extend(validate_obsidian_math(rendered, macros))
         render_latex_document(doc, columns=1)
     except Exception as exc:
         errors.append(str(exc))

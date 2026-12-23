@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Standalone v2 PDF Math & Structure Extractor + Draft Applier (`extract` / `apply`).
 
-Standalone pipeline with zero legacy script dependencies:
+Zero dependency on legacy `notion-paper-ja` scripts:
 1. Extracts reading-order blocks (1- or 2-column), strips running heads/folios/figure text,
    detects right-margin equation numbers, and classifies headings, captions, footnotes,
    theorems, proofs, paragraphs, and references.
@@ -19,15 +19,24 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 import json
 from pathlib import Path
 import re
 import statistics
 import sys
 import tempfile
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 
 import pymupdf as fitz
+
 from PIL import Image, ImageDraw, ImageFont
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import configure_utf8_stdio
+from verify_v2 import pdf_quality_errors
 
 
 EQ_NUM = r"(?:(?:[A-Za-z]+|\d+)\.\d+|[A-Z]\d+|\d+)[a-z]?"
@@ -36,7 +45,10 @@ TAG_END_RE = re.compile(r"\((" + EQ_NUM + r")\)$")
 TAG_FULL_RE = re.compile(rf"^\(({EQ_NUM})\)$")
 PAREN_MAP = str.maketrans({"ð": "(", "Þ": ")"})
 
-CAPTION_EN = re.compile(r"^(?:fig(?:ure)?\.?|table)\s*[A-Z]?\d+\b", re.I)
+# Arabic or (upper-case) Roman numbers; "Figure 1 shows ..." (no delimiter, lower-case verb) is body prose.
+CAPTION_EN = re.compile(
+    r"^(?:fig(?:ure)?\.?|table)\s*(?:[A-Z]?\d+(?:\.\d+)*(?!\.?\d)|(?-i:[IVXL]+))\b"
+    r"(?!\s+(?-i:shows?|illustrates?|characteri[sz]es?|presents?|summari[sz]es?|depicts?|compares?|plots?|lists?|reports?|demonstrates?|gives?|displays?|indicates?|is|are|has|have|provides?|describes?|contains?)\b)", re.I)
 HEADING_EN = re.compile(
     r"^(?:(?:\d+|[A-Z])(?:\.\d+)*\.?\s+[A-Z]|[IVX]{1,5}\.\s+[A-Z]|abstract\b|references\b|"
     r"bibliography\b|acknowledg\w*\b|appendix\b)",
@@ -115,7 +127,7 @@ def union_boxes(boxes) -> list[float]:
 
 def _dump_json(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 @dataclass
@@ -140,6 +152,37 @@ class Line:
     @property
     def size(self) -> float:
         return statistics.median(g["size"] for g in self.glyphs if g["text"].strip())
+
+
+def is_glyph_code(char: str) -> bool:
+    """Non-whitespace ASCII controls / PUA: font-private glyph codes that must never reach prose."""
+    return ("\x01" <= char <= "\x08") or char in "\x0b\x0c" or ("\x0e" <= char <= "\x1f") or ("\ue000" <= char <= "\uf8ff")
+
+
+ABSTRACT_RUN_RE = re.compile(r"^abstract\s*[—–:.\-]\s*\S+(?:\s+\S+){2,}", re.I)
+# All-caps section titles can be set smaller than body text and land low on the page.
+CAPS_HEADING_RE = re.compile(
+    r"^(?:(?:\d+|[IVX]{1,5})\.\s+[A-Z]{2,}[A-Z &:,\-]*|REFERENCES|BIBLIOGRAPHY|ACKNOWLEDGE?MENTS?|APPENDIX(?:\s+[A-Z])?)$"
+)
+ALGORITHM_RE = re.compile(r"^Algorithm\s+\d+\b")
+REGION_HEADING_RE = re.compile(r"^\s*(?:Algorithm\s+\d|(?:TABLE|Table)\s+[IVX\d])")
+
+
+def is_algorithm_title(line: "Line") -> bool:
+    m = ALGORITHM_RE.match(line.text)
+    if not m:
+        return False
+    rest = line.text[m.end():].lstrip()
+    return rest.startswith(":") or bool(re.search(r"bold|medi|cmbx", line.glyphs[0]["font"], re.I))
+
+
+def is_jstor_cover(doc: fitz.Document) -> bool:
+    if len(doc) < 2:
+        return False
+    text = re.sub(r"\s+", " ", doc[0].get_text())
+    return "JSTOR" in text and any(
+        k in text for k in ("Terms and Conditions", "not-for-profit service", "Your use of the JSTOR archive")
+    )
 
 
 def is_math_symbol(char: str) -> bool:
@@ -196,7 +239,7 @@ def math_mask(line: Line) -> list[bool]:
         word = words.get(i, "")
         m_font = bool(MATH_FONT_V2.search(font)) and not ("stix" in font.lower() and "general" in font.lower())
         italic_var = bool(ITALIC_V2.search(font)) and len(word) == 1 and i not in emphasis
-        mask.append(bool(ch.strip() and (m_font or italic_var or is_math_symbol(ch))))
+        mask.append(is_glyph_code(ch) or bool(ch.strip() and (m_font or italic_var or is_math_symbol(ch))))
         neutral.append(
             ch.isspace()
             or ch.isdigit()
@@ -248,6 +291,13 @@ def read_lines(doc: fitz.Document) -> list[list[Line]]:
                             continue
                         prev, first = glyphs[idx - 1], glyphs[idx]
                         gap = first["bbox"][0] - prev["bbox"][2]
+                        small_caps = (  # IEEE "R" + smaller "EFERENCES": one word, not two
+                            prev["text"].isupper()
+                            and first["text"].isupper()
+                            and first["size"] < prev["size"] * 0.9
+                            and gap < first["size"] * 0.15
+                            and (idx < 2 or not glyphs[idx - 2]["text"].isalpha())
+                        )
                         note_marker = (
                             prev["text"].isalnum()
                             and prev["size"] < first["size"] * 0.85
@@ -259,6 +309,7 @@ def read_lines(doc: fitz.Document) -> list[list[Line]]:
                             and not first["text"].isspace()
                             and not (msk[idx - 1] and msk[idx])
                             and not note_marker
+                            and not small_caps
                         ):
                             glyphs.insert(
                                 idx,
@@ -305,10 +356,26 @@ def remove_furniture(pages: list[list[Line]], doc: fitz.Document):
     return kept, dropped
 
 
+def _is_text_box(inside: list[Line]) -> bool:
+    """A framed table / algorithm / theorem box or backdrop, not a figure."""
+    if any(REGION_HEADING_RE.match(ln.text) for ln in inside):
+        return True
+    letters = [len(re.findall(r"[A-Za-z]", ln.text)) for ln in inside]
+    long_lines = sum(n >= 20 for n in letters)
+    # many short labels alone add up to 180 letters inside real figures
+    return long_lines >= 3 or (long_lines >= 2 and sum(letters) >= 180)
+
+
 def remove_figures(pages: list[list[Line]], doc: fitz.Document):
     kept, dropped = [], []
     for lines, page in zip(pages, doc):
-        regions = [rect for img in page.get_images() for rect in page.get_image_rects(img)]
+        regions = []
+        for img in page.get_images():
+            for rect in page.get_image_rects(img):
+                vis = rect & page.rect
+                w, h = vis.width / page.rect.width, vis.height / page.rect.height
+                if w * h < 0.5 and not (w >= 0.8 and h >= 0.5):  # else: scanned-page background layer
+                    regions.append(rect)
         clusters: list[tuple[fitz.Rect, int]] = []
         for d in page.get_drawings():
             rect = fitz.Rect(d["rect"])
@@ -329,10 +396,10 @@ def remove_figures(pages: list[list[Line]], doc: fitz.Document):
                         break
             clusters.append((rect, cnt))
         regions.extend(r for r, c in clusters if c >= 8 and r.width >= 40 and r.height >= 30)
+        centers = [fitz.Point((ln.bbox[0] + ln.bbox[2]) / 2, (ln.bbox[1] + ln.bbox[3]) / 2) for ln in lines]
+        regions = [r for r in regions if not _is_text_box([ln for ln, c in zip(lines, centers) if c in r])]
         local = []
-        for ln in lines:
-            b = ln.bbox
-            ctr = fitz.Point((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+        for ln, ctr in zip(lines, centers):
             if not CAPTION_EN.match(ln.text) and any(ctr in r for r in regions):
                 dropped.append({"page": ln.page, "text": ln.text, "reason": "figure"})
             else:
@@ -415,6 +482,35 @@ def _merge_inline_math_fragments(lines: list[Line]) -> list[Line]:
     return [ln for i, ln in enumerate(lines) if i not in absorbed]
 
 
+def _band_gutter(prose: list[Line], width: float) -> float | None:
+    """Gutter x if some vertical band free of full-width lines holds side-by-side text columns.
+
+    Tolerates full-width abstracts / tables above or below and deeply indented references or pseudocode.
+    """
+    left = [l for l in prose if l.bbox[2] < width * 0.53]
+    right = [l for l in prose if l.bbox[0] > width * 0.47]
+    cuts = sorted((l.bbox[1], l.bbox[3]) for l in prose if l.bbox[0] <= width * 0.47 and l.bbox[2] >= width * 0.53)
+    edges = [(float("-inf"), float("-inf")), *cuts, (float("inf"), float("inf"))]
+    for (_, top), (bottom, _) in zip(edges, edges[1:]):
+        lb = [l for l in left if top - 2 <= l.bbox[1] and l.bbox[3] <= bottom + 2]
+        rb = [l for l in right if top - 2 <= l.bbox[1] and l.bbox[3] <= bottom + 2]
+        if len(lb) < 3 or len(rb) < 3:
+            continue
+        y0 = max(min(l.bbox[1] for l in lb), min(l.bbox[1] for l in rb))
+        y1 = min(max(l.bbox[3] for l in lb), max(l.bbox[3] for l in rb))
+        lb = [l for l in lb if l.bbox[3] > y0 and l.bbox[1] < y1]
+        rb = [l for l in rb if l.bbox[3] > y0 and l.bbox[1] < y1]
+        if len(lb) < 3 or len(rb) < 3:
+            continue
+        # narrow cells are a table, not running text
+        if any(statistics.median(l.bbox[2] - l.bbox[0] for l in col) < width * 0.25 for col in (lb, rb)):
+            continue
+        left_end, right_start = max(l.bbox[2] for l in lb), min(l.bbox[0] for l in rb)
+        if left_end <= right_start + 4:
+            return (left_end + right_start) / 2
+    return None
+
+
 def order_page(lines: list[Line], rect: fitz.Rect) -> tuple[list[Line], int]:
     prose = [l for l in lines if len(re.sub(r"[^a-zA-Z]", "", l.text)) >= 18 and "rotated_text" not in l.flags]
     left = [l for l in prose if l.bbox[0] < rect.width * 0.35 and l.bbox[2] < rect.width * 0.59]
@@ -436,6 +532,10 @@ def order_page(lines: list[Line], rect: fitz.Rect) -> tuple[list[Line], int]:
     gutter = (max(l.bbox[2] for l in left) + right_start) / 2 if two else 0.0
     if two and max(l.bbox[2] for l in left) > right_start + 4:
         two = False
+    if not two:
+        band_gutter = _band_gutter(prose, rect.width)
+        if band_gutter is not None:
+            two, gutter = True, band_gutter
 
     # Detect asymmetric narrow left metadata sidebar ONLY on page 1 with bibliographic/Elsevier keywords
     # (prevents misfiring on single-column nomenclature tables on later pages)
@@ -595,9 +695,19 @@ def pdf_tag_hits(doc: fitz.Document) -> list[dict]:
         return [e for e, ns in nums.items() if len(ns) >= 3]
 
     left_edges = _est_edges(accepted, 0)
+    # Journals that number on the LEFT margin never pass the right-edge test above, so also take the
+    # edge from stand-alone tags that share one x position in the left part of the page (±6 pt: scans).
+    margin = sorted(
+        (h for h, _ in candidates
+         if (h["page"], h["bbox"]) in standalone_tags and h["bbox"][0] < doc[h["page"]].rect.width * 0.25),
+        key=lambda h: h["bbox"][0],
+    )
+    for anchor in margin:
+        if len({h["num"] for h in margin if 0 <= h["bbox"][0] - anchor["bbox"][0] <= 6}) >= 3:
+            left_edges.append(round(anchor["bbox"][0]))
     left_aligned = [
         h for h, _ in candidates
-        if (h["page"], h["bbox"]) in standalone_tags and any(abs(h["bbox"][0] - e) <= 2 for e in left_edges)
+        if (h["page"], h["bbox"]) in standalone_tags and any(abs(h["bbox"][0] - e) <= 6 for e in left_edges)
     ]
     right_edges = _est_edges(accepted + left_aligned, 2)
     return [
@@ -606,7 +716,7 @@ def pdf_tag_hits(doc: fitz.Document) -> list[dict]:
         or (tag_edge is not None and abs(h["bbox"][2] - tag_edge) <= 2)
         or (
             (h["page"], h["bbox"]) in standalone_tags
-            and (any(abs(h["bbox"][0] - e) <= 2 for e in left_edges) or any(abs(h["bbox"][2] - e) <= 2 for e in right_edges))
+            and (any(abs(h["bbox"][0] - e) <= 6 for e in left_edges) or any(abs(h["bbox"][2] - e) <= 2 for e in right_edges))
         )
     ]
 
@@ -618,7 +728,54 @@ def _prose_dominates(line: Line) -> bool:
     return sum(map(len, words)) > sum(c.isalpha() for c in line.text) / 2
 
 
-def classify_line(line: Line, body_size: float, height: float, hits: list[dict]) -> None:
+def _is_sentence(txt: str) -> bool:
+    n = len(re.findall(r"[A-Za-z]{2,}", txt))
+    return n >= 14 or (n >= 8 and txt.endswith(".") and not HEADING_EN.match(txt))
+
+
+def _is_running_prose(txt: str) -> bool:
+    """A body line whose OCR font size jittered upward (starts mid-sentence, hyphenated or sentence-like)."""
+    if len(re.findall(r"[A-Za-z]{2,}", txt)) < 6:
+        return False
+    if txt[0].islower():
+        return True
+    return not HEADING_EN.match(txt) and (txt.endswith(("-", ",", ".")) or bool(re.search(r"[a-z]{2}\. [A-Z][a-z]", txt)))
+
+
+def mark_abstract_runs(lines: list[Line]) -> None:
+    """Keep a bold/italic `Abstract—...` paragraph together instead of one heading per line."""
+    head: Line | None = None
+    prev: Line | None = None
+    for ln in lines:
+        if ABSTRACT_RUN_RE.match(ln.text):
+            head = prev = ln
+            continue
+        if head is None:
+            continue
+        if (
+            ln.page != head.page
+            or ln.column != head.column
+            or abs(ln.size - head.size) > 0.6
+            or ln.bbox[1] - prev.bbox[3] > ln.size * 0.9
+            or ln.kind not in ("heading", "paragraph")
+            or HEADING_EN.match(ln.text) and len(ln.text) < 60
+            or re.match(r"^(?:index\s+terms|key\s*words)\b", ln.text, re.I)
+        ):
+            head = None
+            continue
+        ln.kind = "paragraph"
+        prev = ln
+
+
+def classify_line(
+    line: Line,
+    body_size: float,
+    height: float,
+    hits: list[dict],
+    bold_body: bool = False,
+    page_bars: list[tuple[float, float, float, float]] | tuple = (),
+    page_width: float | None = None,
+) -> None:
     txt = line.text
     b = line.bbox
     if "rotated_text" in line.flags:
@@ -640,19 +797,46 @@ def classify_line(line: Line, body_size: float, height: float, hits: list[dict])
         p_words = re.findall(r"[A-Za-z]{2,}", pref)
         if pref and (ratio > 0.4 or not p_words or has_op):
             line.eq_number = m_tag.group(1)
+    has_fn_bar_above = False
+    if page_bars and not CAPS_HEADING_RE.match(txt) and line.size < body_size * 0.93:
+        eff_w = page_width if page_width is not None else max(line.edge[1], b[2], 595.0)
+        col_left, col_right = line.edge
+        for bx0, by0, bx1, _ in page_bars:
+            bw = bx1 - bx0
+            if by0 <= height * 0.55 or not (18.0 <= bw <= eff_w * 0.60):
+                continue
+            if col_right > col_left:
+                near_left = (col_left - 20.0) <= bx0 <= col_left + max(24.0, (col_right - col_left) * 0.15)
+            else:
+                near_left = bx0 <= eff_w * 0.35
+            if near_left and b[1] >= by0 - 2.0:
+                has_fn_bar_above = True
+                break
     if line.eq_number or (ratio >= 0.55 and not CAPTION_EN.match(txt) and not _prose_dominates(line)):
         line.kind = "display"
     elif CAPTION_EN.match(txt):
         line.kind = "caption"
-    elif line.size < body_size * 0.85 and (
-        b[1] > height * 0.75 or (b[1] > height * 0.70 and line.glyphs[0]["text"].isdigit() and line.glyphs[0]["size"] < line.size * 0.85)
+    elif has_fn_bar_above or (
+        line.size < body_size * 0.85 and not CAPS_HEADING_RE.match(txt) and (
+            b[1] > height * 0.75 or (b[1] > height * 0.70 and line.glyphs[0]["text"].isdigit() and line.glyphs[0]["size"] < line.size * 0.85)
+        )
     ):
         line.kind = "footnote"
         line.flags.append("small_font")
+    elif is_algorithm_title(line):
+        line.kind = "paragraph"  # a "caption" here has no figure/table to attach to and fails verify
+    elif line.size < body_size * 1.17 and ABSTRACT_RUN_RE.match(txt):
+        line.kind = "paragraph"
     elif (
-        line.size >= body_size * 1.17
-        or (len(txt) < 160 and HEADING_EN.match(txt))
-        or (len(txt) < 120 and any(g["text"].isalpha() for g in line.glyphs) and all(re.search(r"bold|medi", g["font"], re.I) for g in line.glyphs if g["text"].isalpha()))
+        (line.size >= body_size * 1.17 and not (line.size < body_size * 1.45 and _is_running_prose(txt)))
+        or (len(txt) < 160 and not txt[0].islower() and not re.match(r"^[A-Z]\s+[a-z]", txt) and HEADING_EN.match(txt))
+        or (
+            len(txt) < 120
+            and not bold_body  # e.g. JSTOR OCR layers set every glyph in Times-Bold
+            and not _is_sentence(txt)
+            and any(g["text"].isalpha() for g in line.glyphs)
+            and all(re.search(r"bold|medi", g["font"], re.I) for g in line.glyphs if g["text"].isalpha())
+        )
     ):
         line.kind = "heading"
     elif not re.search(r"\w", txt) or line.size < body_size * 0.6:
@@ -699,10 +883,43 @@ def can_join_lines(prev: Line, line: Line) -> bool:
     if prev.kind != line.kind or line.kind not in ("paragraph", "reference", "caption", "footnote"):
         return False
     a, b = prev.bbox, line.bbox
+    if is_algorithm_title(line) or re.match(r"^(?:Index\s+Terms|Keywords)\s*[—–:]", line.text):
+        return False
+    if is_algorithm_title(prev):
+        return False
     if line.kind == "caption" and CAPTION_EN.match(line.text):
         return False
     if line.kind == "caption" and prev.page == line.page and prev.column == line.column and abs(prev.size - line.size) < 0.5 and -line.size * 0.4 <= b[1] - a[3] <= line.size * 0.9:
         return True
+    if prev.kind == line.kind == "reference":
+        txt = line.text
+        cross = prev.page != line.page or prev.column != line.column
+        if (prev.column == -1) != (line.column == -1):
+            return False
+        if not cross and (b[1] - a[3] > line.size * 0.9 or b[1] < a[1]):
+            return False
+        at_left_edge = b[0] <= line.edge[0] + line.size * 0.55
+        has_year = bool(re.search(r"\b(?:18|19|20)\d{2}[a-z]?\b", txt))
+        if (
+            re.match(r"^\[\d+\]", txt)
+            or re.match(r"^\d+\.\s+[A-Z]", txt)
+            or re.match(r"^[—―–\-]{2,}", txt)
+            or re.match(r"^[^\W\d_][^():;]{0,160},\s*(?:18|19|20)\d{2}[a-z]?\.(?:\s|$)", txt)
+            or (
+                re.match(r"^(?:[A-ZÀ-Ý][A-Za-zÀ-ÿ'’-]+,\s+[A-Z]\.|[A-ZÀ-Ý]{2,}[,\s]+)", txt)
+                and (has_year or at_left_edge)
+            )
+        ):
+            return False
+        hanging = b[0] > line.edge[0] + line.size * 0.55
+        if hanging:
+            return True
+        unfinished = not re.search(r"[.!?:][\"'’”)]?$", prev.text)
+        if cross:
+            return unfinished
+        cont = bool(re.match(r"[a-z(,;]|(?:and|or|of|to|the|that|which)\b", txt))
+        full = a[2] >= prev.edge[1] - prev.size * 2.5
+        return full or (unfinished and cont)
     marker = line.glyphs[0]
     if LIST_ITEM_RE.match(line.text) or (marker["text"].isalnum() and marker["size"] < line.size * 0.85 and marker["bbox"][3] < b[3] - line.size * 0.2):
         return False
@@ -964,7 +1181,110 @@ def _render_contact_sheets(items: list[tuple[str, str, Path]], sheets_dir: Path,
     return created
 
 
-def extract_v2_candidates(pdf_path: Path, out_dir: Path) -> dict:
+# ---------------------------------------------------------------- arXiv source hint (opt-in, sends the title)
+
+ARXIV_API = "https://export.arxiv.org/api/query"
+MIN_SIMILARITY = 0.88
+ATOM = "{http://www.w3.org/2005/Atom}"
+
+
+def _norm(s: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", s.lower()).split())
+
+
+def title_candidates(pdf_path: Path) -> list[str]:
+    """Largest-type runs of lines on each of the first two pages."""
+    out: list[str] = []
+    with fitz.open(pdf_path) as doc:
+        for page in list(doc)[:2]:
+            lines = []
+            for block in page.get_text("dict")["blocks"]:
+                for line in block.get("lines", []):
+                    text = "".join(s["text"] for s in line["spans"]).strip()
+                    # skip rotated margin text such as the arXiv stamp, which is often the largest type
+                    if (line.get("dir", (1, 0))[0] > 0.9 and not text.startswith("arXiv:")
+                            and len(re.findall(r"[A-Za-z]{2,}", text)) >= 2):
+                        lines.append((max(s["size"] for s in line["spans"]), line["bbox"][1], text))
+            if not lines:
+                continue
+            top = max(size for size, _, _ in lines)
+            title = " ".join(t for size, _, t in sorted(lines, key=lambda x: x[1]) if size >= top - 0.5)
+            if len(title) > 250:  # uniform type (e.g. a JSTOR cover sheet): the title is the first line
+                title = min((x for x in lines if x[0] >= top - 0.5), key=lambda x: x[1])[2]
+            if 15 <= len(title) <= 250 and title not in out:
+                out.append(title)
+    return out
+
+
+def stamped_id(pdf_path: Path) -> str | None:
+    """arXiv's own margin stamp on page 1 (the PDF came from arXiv)."""
+    with fitz.open(pdf_path) as doc:
+        m = re.search(r"arXiv:(\d{4}\.\d{4,5}(?:v\d+)?)\s*\[", doc[0].get_text())
+    return m.group(1) if m else None
+
+
+def find_arxiv_candidate(pdf_path: Path, timeout: float = 3.0) -> dict | None:
+    """{"id", "title"} of a near-identical arXiv title, else None (silently when offline)."""
+    try:
+        titles = title_candidates(pdf_path)
+        if ident := stamped_id(pdf_path):
+            return {"id": ident, "title": titles[0] if titles else ""}
+        for title in titles:
+            query = urllib.parse.urlencode({"search_query": f'ti:"{_norm(title)}"', "max_results": 3})
+            with urllib.request.urlopen(f"{ARXIV_API}?{query}", timeout=timeout) as resp:
+                feed = ET.fromstring(resp.read())
+            for entry in feed.findall(ATOM + "entry"):
+                found = " ".join((entry.findtext(ATOM + "title") or "").split())
+                if SequenceMatcher(None, _norm(title), _norm(found)).ratio() >= MIN_SIMILARITY:
+                    ident = (entry.findtext(ATOM + "id") or "").rsplit("/abs/", 1)[-1]
+                    return {"id": ident, "title": found}
+    except Exception:  # offline, rate-limited or odd PDF: the hint is optional
+        return None
+    return None
+
+
+def arxiv_tip(candidate: dict) -> str:
+    return (f"[TIP] Public arXiv source candidate found: arXiv:{candidate['id']} — "
+            "verify version and use 'ingest-tex' for zero-OCR math")
+
+
+def check_arxiv_source(pdf_path: Path) -> dict | None:
+    """Sends the title to export.arxiv.org; only run when the user asks."""
+    return find_arxiv_candidate(pdf_path)
+
+
+# ---------------------------------------------------------------- PDF adapter: extract -> draft directory
+# Draft contract: any extractor may write these files; `apply_v2_draft` reads only them.
+DRAFT_REQUIRED = ("blocks.json", "math-candidates.v2.json", "structure.blocks.json")
+
+
+def write_draft(out_dir: Path, *, blocks: list, block_structure: dict, candidates: dict, math_map_template: dict,
+                eq_template: dict, split_template: list) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _dump_json(out_dir / "blocks.json", blocks)
+    _dump_json(out_dir / "structure.blocks.json", {"version": 1, "source": "pdf", "blocks": block_structure})
+    _dump_json(out_dir / "math-candidates.v2.json", candidates)
+    _dump_json(out_dir / "math-map.template.json", math_map_template)
+    _dump_json(out_dir / "equations.template.json", {"equations": eq_template})
+    _dump_json(out_dir / "split.template.json", split_template)
+
+
+def validate_draft_dir(draft_dir: Path) -> None:
+    """Raise when a draft directory does not satisfy the contract `apply_v2_draft` relies on."""
+    for name, kind in zip(DRAFT_REQUIRED, (list, dict, dict)):
+        path = Path(draft_dir) / name
+        if not path.is_file():
+            raise FileNotFoundError(f"draft is missing {name}: {draft_dir}")
+        if not isinstance(json.loads(path.read_text(encoding="utf-8-sig")), kind):
+            raise ValueError(f"draft file {name} must hold a JSON {kind.__name__}")
+
+
+def extract_v2_candidates(pdf_path: Path, out_dir: Path, *, requires_text_layer: bool = True,
+                          check_arxiv: bool = False) -> dict:
+    with fitz.open(pdf_path) as doc:
+        quality_errors = pdf_quality_errors(doc, Path(pdf_path).name) if requires_text_layer else []
+    if quality_errors:
+        raise RuntimeError("PDF quality gate failed: " + "; ".join(quality_errors))
     out_dir.mkdir(parents=True, exist_ok=True)
     crops_dir = out_dir / "crops"
     sheets_dir = out_dir / "sheets"
@@ -978,6 +1298,9 @@ def extract_v2_candidates(pdf_path: Path, out_dir: Path) -> dict:
     with fitz.open(pdf_path) as doc:
         page_bars_map = {p_idx + 1: collect_horizontal_bars(page) for p_idx, page in enumerate(doc)}
         raw_pages = read_lines(doc)
+        skipped_cover_pages = [1] if is_jstor_cover(doc) else []
+        if skipped_cover_pages:
+            raw_pages[0] = []
         pages, dropped = remove_furniture(raw_pages, doc)
         pages, fig_dropped = remove_figures(pages, doc)
         dropped.extend(fig_dropped)
@@ -987,7 +1310,8 @@ def extract_v2_candidates(pdf_path: Path, out_dir: Path) -> dict:
         for lines, page in zip(pages, doc):
             local, ncol = order_page(lines, page.rect)
             ordered.extend(local)
-            col_counts.append(ncol)
+            if page.number + 1 not in skipped_cover_pages:
+                col_counts.append(ncol)
 
         hits = pdf_tag_hits(doc)
         prose_sizes = [l.size for l in ordered if len(l.text) >= 25]
@@ -996,9 +1320,20 @@ def extract_v2_candidates(pdf_path: Path, out_dir: Path) -> dict:
         for h in hits:
             hits_by_page.setdefault(h["page"] + 1, []).append(h)
 
+        fonts = [g["font"] for l in ordered for g in l.glyphs if g["text"].isalpha()]
+        bold_body = sum(bool(re.search(r"bold|medi", f, re.I)) for f in fonts) > len(fonts) / 2
         in_refs_cls = False
         for ln in ordered:
-            classify_line(ln, body_size, doc[ln.page - 1].rect.height, hits_by_page.get(ln.page, []))
+            pg_rect = doc[ln.page - 1].rect
+            classify_line(
+                ln,
+                body_size,
+                pg_rect.height,
+                hits_by_page.get(ln.page, []),
+                bold_body,
+                page_bars=page_bars_map.get(ln.page, ()),
+                page_width=pg_rect.width,
+            )
             s_txt = ln.text.strip()
             if ln.kind == "heading" and re.match(r"^(?:references|bibliography)\b", s_txt, re.I):
                 in_refs_cls = True
@@ -1019,6 +1354,7 @@ def extract_v2_candidates(pdf_path: Path, out_dir: Path) -> dict:
                     in_refs_cls = False
                 else:
                     ln.kind = "reference"
+        mark_abstract_runs(ordered)
         group_numbered_displays(ordered)
 
         blocks: list[dict] = []
@@ -1062,10 +1398,10 @@ def extract_v2_candidates(pdf_path: Path, out_dir: Path) -> dict:
                 trimmed = True
                 while trimmed and start < stop:
                     trimmed = False
-                    while start < stop and (line.glyphs[start]["text"].isspace() or line.glyphs[start]["text"] in ",.;:"):
+                    while start < stop and not is_glyph_code(line.glyphs[start]["text"]) and (line.glyphs[start]["text"].isspace() or line.glyphs[start]["text"] in ",.;:"):
                         start += 1
                         trimmed = True
-                    while stop > start and (line.glyphs[stop - 1]["text"].isspace() or line.glyphs[stop - 1]["text"] in ",.;:"):
+                    while stop > start and not is_glyph_code(line.glyphs[stop - 1]["text"]) and (line.glyphs[stop - 1]["text"].isspace() or line.glyphs[stop - 1]["text"] in ",.;:"):
                         stop -= 1
                         trimmed = True
                     if start >= stop:
@@ -1175,16 +1511,15 @@ def extract_v2_candidates(pdf_path: Path, out_dir: Path) -> dict:
         for cid, item in candidates.items()
     }
 
-    _dump_json(out_dir / "blocks.json", blocks)
-    _dump_json(out_dir / "structure.blocks.json", {"version": 1, "source": "pdf", "blocks": block_structure})
-    _dump_json(out_dir / "math-candidates.v2.json", candidates)
-    _dump_json(out_dir / "math-map.template.json", math_map_template)
-    _dump_json(out_dir / "equations.template.json", {"equations": eq_template})
-    _dump_json(out_dir / "split.template.json", _propose_section_splits(blocks))
+    write_draft(out_dir, blocks=blocks, block_structure=block_structure, candidates=candidates,
+                math_map_template=math_map_template, eq_template=eq_template,
+                split_template=_propose_section_splits(blocks))
 
     summary = {
         "pdf": str(pdf_path),
+        "source_pdf": str(Path(pdf_path).resolve()),
         "pages": n_pages,
+        "skipped_cover_pages": skipped_cover_pages,
         "dominant_columns": Counter(col_counts).most_common(1)[0][0] if col_counts else 1,
         "total_blocks": len(blocks),
         "structured_blocks": len(block_structure),
@@ -1197,6 +1532,9 @@ def extract_v2_candidates(pdf_path: Path, out_dir: Path) -> dict:
         "display_contact_sheets": [str(p) for p in display_sheets],
         "suspicious_low_math_density": low_density_warn,
     }
+    if check_arxiv and (candidate := find_arxiv_candidate(pdf_path)):
+        summary["arxiv_candidate"] = candidate
+        print(arxiv_tip(candidate), file=sys.stderr)
     _dump_json(out_dir / "summary.v2.json", summary)
     return summary
 
@@ -1227,12 +1565,13 @@ def apply_v2_draft(
     force: bool = False,
 ) -> dict:
     """Apply resolved math-map + equations + section splits into a v2 paper directory."""
-    blocks = json.loads((draft_dir / "blocks.json").read_text(encoding="utf-8"))
-    candidates = json.loads((draft_dir / "math-candidates.v2.json").read_text(encoding="utf-8"))
-    block_struct = json.loads((draft_dir / "structure.blocks.json").read_text(encoding="utf-8")).get("blocks", {})
-    mapping = json.loads(map_path.read_text(encoding="utf-8"))
+    validate_draft_dir(draft_dir)
+    blocks = json.loads((draft_dir / "blocks.json").read_text(encoding="utf-8-sig"))
+    candidates = json.loads((draft_dir / "math-candidates.v2.json").read_text(encoding="utf-8-sig"))
+    block_struct = json.loads((draft_dir / "structure.blocks.json").read_text(encoding="utf-8-sig")).get("blocks", {})
+    mapping = json.loads(map_path.read_text(encoding="utf-8-sig"))
     sec_file = sections_path or (draft_dir / "split.template.json")
-    sec_entries = json.loads(sec_file.read_text(encoding="utf-8"))
+    sec_entries = json.loads(sec_file.read_text(encoding="utf-8-sig"))
 
     # A1: Validate numbered equations up front so unfilled null entries never slip past apply
     numbered_eq_ids = sorted({b["eq_number"] for b in blocks if b.get("kind") == "display" and b.get("eq_number")})
@@ -1240,7 +1579,7 @@ def apply_v2_draft(
     if numbered_eq_ids:
         if equations_path is None or not equations_path.is_file():
             raise ValueError(f"Paper has {len(numbered_eq_ids)} numbered equations; pass --equations <equations.json>")
-        raw_eq = json.loads(equations_path.read_text(encoding="utf-8"))
+        raw_eq = json.loads(equations_path.read_text(encoding="utf-8-sig"))
         eq_map = raw_eq.get("equations", raw_eq) if isinstance(raw_eq, dict) else {}
         missing_eqs = [eid for eid in numbered_eq_ids if not isinstance(eq_map.get(eid), str) or not eq_map[eid].strip()]
         if missing_eqs:
@@ -1249,7 +1588,7 @@ def apply_v2_draft(
             if isinstance(v, str) and v.strip():
                 eq_dict[str(k)] = v.strip()
     elif equations_path and equations_path.is_file():
-        raw_eq = json.loads(equations_path.read_text(encoding="utf-8"))
+        raw_eq = json.loads(equations_path.read_text(encoding="utf-8-sig"))
         eq_map = raw_eq.get("equations", raw_eq) if isinstance(raw_eq, dict) else {}
         for k, v in eq_map.items():
             if isinstance(v, str) and v.strip():
@@ -1366,7 +1705,7 @@ def apply_v2_draft(
                 if blk["id"] in block_struct:
                     para_struct_flat[f"{stem}:{len(sec_paras)}"] = block_struct[blk["id"]]
 
-            (stage / "sections" / fname).write_text("\n\n".join(sec_paras) + "\n", encoding="utf-8")
+            (stage / "sections" / fname).write_text("\n\n".join(sec_paras) + "\n", encoding="utf-8", newline="\n")
 
         (paper_dir / "rebuild").mkdir(exist_ok=True)
         (paper_dir / "meta").mkdir(exist_ok=True)
@@ -1374,7 +1713,7 @@ def apply_v2_draft(
         if sec_dst.exists():
             sec_dst.rename(stage / "old-sections")
         (stage / "sections").rename(sec_dst)
-        (paper_dir / "full.txt").write_text("\n\n".join(all_nonempty_paras) + "\n", encoding="utf-8")
+        (paper_dir / "full.txt").write_text("\n\n".join(all_nonempty_paras) + "\n", encoding="utf-8", newline="\n")
         _dump_json(paper_dir / "rebuild/inline-math.json", {"inline": inline_dict})
         _dump_json(paper_dir / "rebuild/equations.json", {"equations": eq_dict})
         _dump_json(paper_dir / "meta/structure.json", {"version": 2, "source": "pdf", "paragraphs": para_struct_flat})
@@ -1382,7 +1721,7 @@ def apply_v2_draft(
         pm_file = paper_dir / "meta/page_map.json"
         existing_hub = {}
         if pm_file.is_file():
-            existing_hub = json.loads(pm_file.read_text(encoding="utf-8")).get("hub", {})
+            existing_hub = json.loads(pm_file.read_text(encoding="utf-8-sig")).get("hub", {})
         hub_obj = {
             "title": title_ja.strip() or existing_hub.get("title", ""),
             "citation": citation.strip() or existing_hub.get("citation", ""),
@@ -1402,6 +1741,12 @@ def apply_v2_draft(
                 "children": children,
             },
         )
+
+    summary_file = draft_dir / "summary.v2.json"
+    if not (paper_dir / "SOURCE.txt").exists() and summary_file.is_file():
+        source = str(json.loads(summary_file.read_text(encoding="utf-8-sig")).get("source_pdf") or "")
+        if source.lower().endswith(".pdf") and Path(source).is_file():
+            (paper_dir / "SOURCE.txt").write_text(source + "\n", encoding="utf-8", newline="\n")
 
     return {
         "paragraphs": len(all_nonempty_paras),
@@ -1434,6 +1779,7 @@ def main(argv: list[str] | None = None) -> int:
     if raw_args and raw_args[0] not in ("extract", "apply", "-h", "--help"):
         raw_args = ["extract"] + list(raw_args)
 
+    configure_utf8_stdio()
     args = ap.parse_args(raw_args)
     if args.cmd == "extract":
         res = extract_v2_candidates(args.pdf, args.out_dir)

@@ -1,0 +1,1061 @@
+#!/usr/bin/env python3
+"""Check transcribed math against page images of the source PDF (`audit-math`).
+
+M0  symbol census (no model): risk flags for rare subscripts, sub/sup mixing, ambiguous `/`, accents.
+M1  map every EQ / IM / table math span, plus a sample of dropped glyph runs, to a physical PDF page.
+M2  `claude -p` reads 220 dpi page tiles and reports the printed formula; seven planted mutations go in
+    their own batch and measure whether the run can be trusted.
+M3  proposed fixes must be safe, compile with LuaLaTeX and survive a second reading before they are
+    written; `meta/math_audit.json` binds the result to the current files.
+
+TeX-derived papers skip the model: equation numbers are compared with the tags in the source PDF.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from difflib import SequenceMatcher
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+
+import pymupdf as fitz
+
+import platform_config
+from audit_paper import read_tsv
+from common import (atomic_write_text, configure_utf8_stdio, extract_cell_math_spans, sha256_file,
+                    sha256_text, strip_cell_math_spans, unsafe_tex)
+from llm_client import call_claude_vision
+from math_extract_v2 import pdf_tag_hits, validate_draft_dir
+from paper_ir import (find_source_pdf, has_unconverted_tokens, is_reference_stem, is_tex_source, list_table_tsvs,
+                      math_audit_hashes)
+
+DEFAULT_MODEL = "claude-opus-5-6"
+AUTO_FILL_DEFAULT_MODEL = "claude-sonnet-5-6"
+MIN_CANARY_RECALL = 0.85
+MAX_DROP_CHECKS = 15
+BATCH_ITEMS = 30
+IM_TOKEN = re.compile(r"⟦IM:([A-Za-z0-9._-]+)⟧")
+ANY_TOKEN = re.compile(r"⟦(?:EQ|IM|TABLE|FIG|MC):[A-Za-z0-9._-]+⟧")
+
+SYSTEM_PROMPT = r"""You proofread LaTeX transcriptions of mathematics against images of the printed page.
+The images are overlapping tiles of the listed PDF pages, each preceded by a label.
+For every item find the printed formula on that page (surrounding_en_context shows where; >>><<< marks it),
+read it glyph by glyph from the IMAGE, and only then compare it with current_latex. Do not trust current_latex.
+
+Real differences: a subscript versus superscript, a different letter or digit, accents (bar, tilde, hat),
+dots above or lines below letters (\dot, \ddot, \underline), negation slashes through relations (\notin versus \in, \neq versus =),
+primes, relations (< versus \le), signs, what lies inside a fraction or root, missing or extra terms,
+bold / calligraphic / blackboard variables.
+Not differences: italic versus upright words, spacing, \displaystyle, aligned/gathered wrappers, line breaks,
+equation numbers, trailing punctuation, equivalent commands.
+kind DROP_CHECK: these glyphs were removed from the text. status "ok" if nothing mathematical is lost (running
+head, page or footnote number, table or figure content, or already present in the context); else "mismatch".
+
+Answer with ONLY a JSON array, one object per item, keys in exactly this order:
+{"id": "...", "printed_latex": "what the page prints", "diff_note": "the difference, or empty if identical",
+ "status": "ok" | "mismatch" | "source_erratum_suspect" | "unreadable", "fixed_latex": "..."}
+status "ok" requires an empty diff_note. For "mismatch", fixed_latex is the complete replacement for current_latex
+in the same style (no $ delimiters, no equation number). Use "source_erratum_suspect" only when current_latex
+matches the print but the print itself looks wrong. Escape every backslash for JSON."""
+
+
+# ---------------------------------------------------------------- M0: symbol census
+
+_ARG = r"(?:\{(?:[^{}]|\{[^{}]*\})*\}|\\[A-Za-z]+|[^\s{}\\])"
+_BASE = (r"(?:\\(?:mathit|mathrm|mathbf|boldsymbol|mathcal|mathbb|bar|tilde|hat)\{(?:[^{}]|\{[^{}]*\})*\}"
+         r"|\\(?!sum|prod|int|max|min|lim|arg|under|over|left|right)[A-Za-z]+|[A-Za-z])")
+SCRIPTED = re.compile(rf"({_BASE})'*((?:\s*[_^]\s*{_ARG})+)")
+SCRIPT = re.compile(rf"([_^])\s*({_ARG})")
+
+
+def census(formulas: dict[str, str]) -> dict[str, list[str]]:
+    """key -> risk flags."""
+    pairs: dict[str, list[tuple[str, str, str]]] = {}
+    count: Counter = Counter()
+    kinds: dict[str, set] = defaultdict(set)
+    for key, tex in formulas.items():
+        found = []
+        for m in SCRIPTED.finditer(tex):
+            for mark, arg in SCRIPT.findall(m.group(2)):
+                item = (m.group(1), mark, arg.strip("{}"))
+                found.append(item)
+                count[item] += 1
+                kinds[item[0]].add(mark)
+        pairs[key] = found
+    base_total: Counter = Counter()
+    for (base, _, _), n in count.items():
+        base_total[base] += n
+    flags: dict[str, list[str]] = {}
+    for key, tex in formulas.items():
+        f = []
+        for item in pairs[key]:
+            if count[item] == 1 and base_total[item[0]] - 1 >= 3:
+                f.append(f"rare script {item[0]}{item[1]}{{{item[2]}}}")
+            if len(kinds[item[0]]) > 1:
+                f.append(f"{item[0]} appears with both sub- and superscripts")
+        if "\\displaystyle" not in tex and re.search(r"/\s*[^\s{(]+\s*(?:[+\-]|[A-Za-z\\])", tex):
+            f.append("inline '/' with unclear denominator")
+        if re.search(r"\\(?:bar|tilde|hat|widehat|widetilde|overline|underline|ddot|dot)(?![A-Za-z])|'|\\prime", tex):
+            f.append("accent or prime")
+        if re.search(r"<|>|\\(?:le|ge|leq|geq|prec|succ)(?![A-Za-z])", tex):
+            f.append("strict/weak inequality")
+        if re.search(r"\\(?:notin|neq|ne|not)(?![A-Za-z])|[∉≠]", tex):
+            f.append("negated relation")
+        flags[key] = list(dict.fromkeys(f))[:4]
+    return flags
+
+
+# ---------------------------------------------------------------- M1: items and pages
+
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKC", s).lower())
+
+
+def _paras(path: Path) -> list[str]:
+    return [p.strip() for p in re.split(r"\n\s*\n", path.read_text(encoding="utf-8-sig").strip()) if p.strip()]
+
+
+def _json_dict(path: Path, key: str) -> dict:
+    data = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
+    return data.get(key, data)
+
+
+class PageFinder:
+    def __init__(self, doc, blocks: list[dict]):
+        self.pages = {i + 1: _norm(p.get_text()) for i, p in enumerate(doc)}
+        self.blocks = [(b["page"], _norm(ANY_TOKEN.sub("", b.get("text", "")))) for b in blocks]
+
+    def find(self, left: str, right: str, whole: str = "") -> int | None:
+        keys = []
+        for n in (50, 35, 24, 16, 12):
+            keys += [k for k in (_norm(left)[-n:], _norm(right)[:n]) if len(k) >= min(n, 12)]
+        chunks = sorted((_norm(c) for c in ANY_TOKEN.split(whole)), key=len, reverse=True)
+        keys += [c[i:i + 30] for c in chunks[:3] if len(c) >= 20 for i in (0, max(0, len(c) // 2 - 15))]
+        for key in keys:
+            hits = [p for p, t in self.blocks if key in t] or [p for p, t in self.pages.items() if key in t]
+            if len(set(hits)) == 1:
+                return hits[0]
+        return None
+
+
+def _context(text: str, start: int, end: int, latex: dict[str, str]) -> str:
+    def plain(s: str) -> str:
+        return IM_TOKEN.sub(lambda m: f"${latex.get(m.group(1), '?')}$", s)
+
+    return f"{plain(text[:start])[-60:]}>>>{plain(text[start:end])}<<<{plain(text[end:])[:60]}"
+
+
+def collect_items(paper_dir: Path, doc) -> dict:
+    """Items to check, each bound to a page; `unlocated` lists formulas with no page."""
+    equations = _json_dict(paper_dir / "rebuild/equations.json", "equations")
+    inline = _json_dict(paper_dir / "rebuild/inline-math.json", "inline")
+    draft = paper_dir / "_scratch/draft"
+    load = lambda n, d: json.loads((draft / n).read_text(encoding="utf-8-sig")) if (draft / n).is_file() else d
+    blocks = load("blocks.json", [])
+    candidates, mapping = load("math-candidates.v2.json", {}), load("math-map.json", {})
+    finder = PageFinder(doc, blocks)
+    block_text = {b["id"]: b.get("text", "") for b in blocks}
+
+    resolved: dict[str, object] = {}
+    for cid, cand in candidates.items():
+        entry = mapping.get(cid)
+        value = entry.get("latex") if isinstance(entry, dict) else entry
+        resolved[cid] = value if value is not None else cand.get("auto_latex")
+
+    def cid_context(cid: str, occ: dict) -> str:
+        text = block_text.get(occ.get("block"), "")
+        token = f"⟦MC:{cid}⟧"
+        at = text.find(token)
+        if at < 0:
+            return ""
+        fill = lambda s: re.sub(r"⟦MC:(\w+)⟧", lambda m: f"${resolved.get(m.group(1)) or '?'}$", s)
+        return f"{fill(text[:at])[-60:]}>>>{fill(token)}<<<{fill(text[at + len(token):])[:60]}"
+
+    stems = [p.stem for p in sorted((paper_dir / "sections").glob("*.txt")) if not is_reference_stem(p.stem, set())]
+    uses: dict[str, list[dict]] = defaultdict(list)  # IM id -> section occurrences
+    eq_uses: dict[str, dict] = {}
+    table_pages: dict[str, int | None] = {}
+    for stem in stems:
+        paras = _paras(paper_dir / "sections" / f"{stem}.txt")
+
+        def near(i: int) -> int | None:  # page of the closest paragraph with findable prose
+            for j in (i + s * d for d in range(1, 8) for s in (-1, 1)):
+                if 0 <= j < len(paras) and (hit := finder.find("", "", paras[j])):
+                    return hit
+            return None
+
+        for p_i, para in enumerate(paras):
+            for t_key in re.findall(r"⟦TABLE:([A-Za-z0-9._-]+)⟧", para):
+                table_pages[t_key] = near(p_i)
+            for m in re.finditer(r"⟦(IM|EQ):([A-Za-z0-9._-]+)⟧", para):
+                left = ANY_TOKEN.split(para[: m.start()])[-1]
+                right = ANY_TOKEN.split(para[m.end():])[0]
+                page = finder.find(left, right, para)
+                if page is None and not _norm(ANY_TOKEN.sub("", para)):
+                    page = near(p_i)  # a formula standing alone, e.g. inside an algorithm
+                occ = {"stem": stem, "para": p_i, "page": page, "context": _context(para, m.start(), m.end(), inline)}
+                if m.group(1) == "IM":
+                    uses[m.group(2)].append(occ)
+                else:
+                    eq_uses.setdefault(m.group(2), occ)
+
+    flags = census({**{f"EQ:{k}": v for k, v in equations.items()}, **{f"IM:{k}": v for k, v in inline.items()}})
+    items: list[dict] = []
+    unlocated: list[str] = []
+
+    def add(kind: str, ref: str, latex: str, page: int, context: str, **extra) -> None:
+        items.append({"kind": kind, "ref": ref, "latex": latex, "page": page, "context": context,
+                      "flags": flags.get(f"{kind}:{ref}", []), **extra})
+
+    tags: dict[str, int] = {}
+    for h in pdf_tag_hits(doc):
+        tags.setdefault(str(h["num"]).strip("()"), h["page"] + 1)
+    last_page = None
+    for num, latex in equations.items():
+        occ = eq_uses.get(num, {})
+        head = num.split("-")[0]
+        page = tags.get(num) or tags.get(head) or occ.get("page")
+        if page is None:
+            unlocated.append(f"EQ:{num}")
+            continue
+        last_page = page
+        add("EQ", num, latex, page, f"display equation numbered ({num}); {occ.get('context', '')}")
+        tail_page = tags.get(num.split("-")[-1])
+        if tail_page and tail_page != page:
+            add("EQ", num, latex, tail_page, f"last row of the display numbered ({num})")
+
+    squash = lambda s: re.sub(r"\s+|\\displaystyle", "", s or "")
+    cids_by_latex: dict[str, list[str]] = defaultdict(list)
+    for cid, value in resolved.items():
+        if isinstance(value, str) and value not in ("drop", "false"):
+            cids_by_latex[squash(value)].append(cid)
+    for key, latex in inline.items():
+        occs = uses.get(key, [])
+        if not occs:
+            continue
+        risky = bool(flags.get(f"IM:{key}"))
+        covered: set[int] = set()
+        cids = cids_by_latex.get(squash(latex), [])
+        for cid in cids:
+            occ_list = candidates[cid].get("occurrences", [])
+            for occ in occ_list if risky else occ_list[:1]:
+                if occ["page"] in covered:
+                    continue
+                covered.add(occ["page"])
+                add("IM", key, latex, occ["page"], cid_context(cid, occ), cid=cid)
+        for occ in occs:  # hand-typed math and occurrences the extractor never saw
+            if occ["page"] is not None and occ["page"] not in covered and (not cids or not covered or risky):
+                covered.add(occ["page"])
+                add("IM", key, latex, occ["page"], occ["context"])
+        if not covered:
+            unlocated.append(f"IM:{key}")
+
+    for tsv in list_table_tsvs(paper_dir / "rebuild/tables"):
+        rows = read_tsv(tsv)
+        inners = [s[1:-1] for row in rows for cell in row for s in extract_cell_math_spans(cell)]
+        spans = list(dict.fromkeys(s for s in inners if re.search(r"\\|[_^=<>{}]|^[A-Za-z]$", s)))
+        if not spans:
+            continue
+        cells = {k for row in rows for c in row if len(k := _norm(strip_cell_math_spans(c))) >= 6}
+        hits = Counter(p for c in cells for p, text in finder.pages.items() if c in text)
+        best = hits.most_common(2)
+        page = best[0][0] if best and best[0][1] >= 2 and (len(best) == 1 or best[0][1] > best[1][1]) else None
+        page = page or table_pages.get(tsv.stem.removeprefix("table").lstrip("-"))
+        for i, span in enumerate(spans, 1):
+            ref = f"{tsv.stem}#{i}"
+            if page is None:
+                unlocated.append(f"IM:{ref}")
+            else:
+                items.append({"kind": "IM", "ref": ref, "latex": span.strip("`"), "span": span, "page": page,
+                              "table": tsv.name,
+                              "context": f"cell of {tsv.stem}", "flags": []})
+
+    mathy = lambda c: bool(re.search(r":(?:sub|sup)\b|[\u0370-\u03ff]|[=≤≥∑∈]", c.get("signature", "") + c.get("raw", "")))
+    dropped = [(cid, c) for cid, c in candidates.items()
+               if resolved.get(cid) in ("drop", "false", False) and mathy(c) and c.get("occurrences")]
+    for cid, cand in dropped[:MAX_DROP_CHECKS]:
+        occ = cand["occurrences"][0]
+        add("DROP_CHECK", cid, f"(removed glyphs: {cand.get('raw', '')})", occ["page"], cid_context(cid, occ))
+    return {"items": items, "unlocated": unlocated, "uses": uses, "equations": equations, "inline": inline,
+            "census_flagged": sum(bool(v) for v in flags.values())}
+
+
+# ---------------------------------------------------------------- M2: page tiles and vision calls
+
+def page_tiles(page) -> list[tuple[str, bytes]]:
+    """Overlapping halves (quarters on two-column pages) of the printed area at up to 220 dpi."""
+    boxes = [fitz.Rect(b[:4]) for b in page.get_text("blocks") if b[4].strip()]
+    area = fitz.Rect(page.rect)
+    if boxes:
+        union = fitz.Rect(boxes[0])
+        for b in boxes[1:]:
+            union |= b
+        area = (union + (-14, -14, 14, 14)) & page.rect
+    mid_x, mid_y, width = page.rect.width / 2, (area.y0 + area.y1) / 2, page.rect.width
+    right = sum(b.x0 >= mid_x - 10 and b.width < width * 0.55 for b in boxes)
+    left = sum(b.x1 <= mid_x + 10 and b.width < width * 0.55 for b in boxes)
+    columns = ([("left ", area.x0, mid_x + 8), ("right ", mid_x - 8, area.x1)] if min(left, right) >= 4
+               else [("", area.x0, area.x1)])
+    out = []
+    for col, x0, x1 in columns:
+        for row, y0, y1 in (("top", area.y0, mid_y + 22), ("bottom", mid_y - 22, area.y1)):
+            clip = fitz.Rect(x0, y0, x1, y1)
+            dpi = min(220, int(1568 * 72 / max(clip.width, clip.height)))
+            out.append((col + row, page.get_pixmap(dpi=dpi, clip=clip).tobytes("png")))
+    return out
+
+
+def parse_reply(text: str) -> list[dict]:
+    body = text[text.find("["): text.rfind("]") + 1]
+    # LaTeX backslashes are often left unescaped (`\beta` would silently become a backspace).
+    body = re.sub(r'\\\\|\\"|\\', lambda m: m.group(0) if len(m.group(0)) == 2 else "\\\\", body)
+    data = json.loads(body)
+    return [d for d in data if isinstance(d, dict) and "id" in d]
+
+
+def verdict(reply: dict | None) -> str:
+    if not reply or reply.get("status") not in ("ok", "mismatch", "source_erratum_suspect"):
+        return "unreadable"
+    if reply["status"] == "ok" and str(reply.get("diff_note") or "").strip():
+        return "mismatch"
+    return reply["status"]
+
+
+_TOKEN = re.compile(r"\\(?:mathcal|mathbb|mathbf|mathrm|mathfrak|mathscr|boldsymbol)\{[^{}]*\}|\\[A-Za-z]+|\S")
+_SYMBOL = re.compile(r"\\(?:math(?:cal|bb|bf|frak|scr)\{|boldsymbol\{|(?:var)?(?:epsilon|phi|theta|sigma|rho|pi)\b|"
+                     r"digamma|Delta|Lambda|Gamma|Omega|Sigma|Pi|Phi|ell\b)")
+
+
+def symbol_swaps(old: str, new: str) -> set[str]:
+    """Letter-like tokens of `old` that the reading replaced by another symbol (e.g. `\\mathcal{F}`)."""
+    a, b = _TOKEN.findall(old), _TOKEN.findall(new)
+    return {a[i] for tag, i, i2, j, j2 in SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+            if tag == "replace" and i2 - i == j2 - j == 1 and (_SYMBOL.match(a[i]) or _SYMBOL.match(b[j]))}
+
+
+def make_batches(items: list[dict]) -> list[list[dict]]:
+    by_page: dict[int, list[dict]] = defaultdict(list)
+    for it in items:
+        by_page[it["page"]].append(it)
+    return [group[i:i + BATCH_ITEMS] for _, group in sorted(by_page.items()) for i in range(0, len(group), BATCH_ITEMS)]
+
+
+class Reader:
+    def __init__(self, doc, model: str, vision, workers: int):
+        self.doc, self.model, self.vision, self.workers = doc, model, vision, workers
+        self.tiles: dict[int, list] = {}
+        self.calls: list[dict] = []
+        self.errors: list[str] = []
+        self.n = 0
+
+    def _content(self, batch: list[dict]) -> list[dict]:
+        content: list[dict] = []
+        for page in self._pages(batch):
+            for label, png in self.tiles[page]:
+                content.append({"type": "text", "text": f"[PDF page {page}, {label}]"})
+                content.append({"type": "image", "source": {
+                    "type": "base64", "media_type": "image/png", "data": base64.b64encode(png).decode()}})
+        listing = [{"id": it["id"], "kind": it["kind"], "page": it["page"], "current_latex": it["latex"],
+                    "surrounding_en_context": it["context"], "risk_flags": it["flags"]} for it in batch]
+        content.append({"type": "text", "text": "Items:\n" + json.dumps(listing, ensure_ascii=False, indent=1)})
+        return content
+
+    def _pages(self, batch: list[dict]) -> list[int]:
+        return sorted({p for it in batch for p in [it["page"], *it.get("near", [])]})
+
+    def _render(self, batches: list[list[dict]]) -> None:
+        for page in sorted({p for b in batches for p in self._pages(b)} - set(self.tiles)):
+            self.tiles[page] = page_tiles(self.doc[page - 1])  # PyMuPDF is not thread-safe: render here
+
+    def read(self, batches: list[list[dict]]) -> dict[str, dict]:
+        """Assign opaque ids and read every batch; unanswered items are asked once more, with the
+        neighbouring pages (paragraphs and tables run across page breaks)."""
+        for batch in batches:
+            for it in batch:
+                if "id" not in it:
+                    self.n += 1
+                    it["id"] = f"m{self.n:03d}"
+        self._render(batches)
+
+        def one(batch: list[dict]) -> list[dict]:
+            try:
+                text, usage = self.vision(self.model, SYSTEM_PROMPT, self._content(batch))
+                self.calls.append(usage)
+                return parse_reply(text)
+            except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                self.errors.append(f"{type(exc).__name__}: {str(exc)[:200]}")
+                return []
+
+        replies: dict[str, dict] = {}
+        pending = batches
+        for _ in range(2):
+            with ThreadPoolExecutor(max_workers=self.workers) as ex:
+                for out in ex.map(one, pending):
+                    replies.update({str(r["id"]): r for r in out})
+            pending = [rest for b in pending if (rest := [it for it in b if verdict(replies.get(it["id"])) == "unreadable"])]
+            if not pending:
+                break
+            for it in (it for b in pending for it in b):
+                it["near"] = [p for p in (it["page"] - 1, it["page"] + 1) if 1 <= p <= len(self.doc)]
+            self._render(pending)
+        return replies
+
+
+# ---------------------------------------------------------------- canaries
+
+def _swap_index(tex: str) -> str | None:
+    table = {"i": "j", "j": "i", "r": "v", "v": "r", "1": "2", "2": "1", "t": "s", "n": "m", "s": "t", "k": "l"}
+    m = re.search(r"_\{?([ijrvtnsk12])(?![A-Za-z])", tex)
+    return tex[: m.start(1)] + table[m.group(1)] + tex[m.end(1):] if m else None
+
+
+def _first_sub(pattern: str, repl, tex: str) -> str | None:
+    out, n = re.subn(pattern, repl, tex, count=1)
+    return out if n and out != tex else None
+
+
+MUTATIONS = {
+    "sub<->sup": lambda t: _first_sub(r"(?<=[A-Za-z}])_(?=\{?[A-Za-z0-9])(?<!sum_)(?<!prod_)(?<!max_)(?<!min_)", "^", t)
+    if not re.search(r"\\(?:sum|prod|max|min|lim|int)_", t) and "^" not in t else None,
+    "accent": lambda t: _first_sub(r"\\(bar|tilde|hat)(?![A-Za-z])",
+                                   lambda m: "\\" + {"bar": "tilde", "tilde": "hat", "hat": "bar"}[m.group(1)], t),
+    "prime": lambda t: t.replace("'", "", 1) if "'" in t else _first_sub(r"(?<![\\A-Za-z])([A-Za-z])(?=_)", r"\1'", t),
+    "inequality": lambda t: _first_sub(r"\\leq?(?![A-Za-z])|\\geq?(?![A-Za-z])|<|>",
+                                       lambda m: {"<": r"\le ", ">": r"\ge "}.get(
+                                           m.group(0), "<" if m.group(0).startswith(r"\l") else ">"), t),
+    "fraction scope": lambda t: _first_sub(r"\\frac(\{(?:[^{}]|\{[^{}]*\})*\})\{((?:[^{}+\-]|\{[^{}]*\})+)([+\-])([^{}]+)\}",
+                                           r"\\frac\1{\2}\3\4", t),
+    "index": _swap_index,
+    "sign": lambda t: _first_sub(r"(?<=[A-Za-z0-9})\]])(\s*)([+\-])(?=\s*[\\A-Za-z0-9(])",
+                                 lambda m: m.group(1) + ("-" if m.group(2) == "+" else "+"), t),
+}
+
+
+def make_canaries(items: list[dict]) -> list[dict]:
+    """One planted error per mutation type, on real formulas from as few pages as possible."""
+    pool = [it for it in items if it["kind"] != "DROP_CHECK" and "table" not in it]
+    weight = Counter(it["page"] for it in pool for fn in MUTATIONS.values() if fn(it["latex"]))
+    used: set[str] = set()
+    pages: set[int] = set()
+    out = []
+    for name, fn in MUTATIONS.items():
+        options = [it for it in pool if it["ref"] not in used and fn(it["latex"])]
+        options.sort(key=lambda it: (it["page"] not in pages, -weight[it["page"]], it["kind"] != "EQ", it["ref"]))
+        if not options:
+            continue
+        it = options[0]
+        used.add(it["ref"])
+        pages.add(it["page"])
+        out.append({**{k: v for k, v in it.items() if k != "id"}, "latex": fn(it["latex"]),
+                    "context": it["context"].split(">>>")[0] + ">>> (formula) <<<" + it["context"].split("<<<")[-1]
+                    if ">>>" in it["context"] else it["context"], "mutation": name, "original": it["latex"]})
+    return out
+
+
+# ---------------------------------------------------------------- M3: compile gate and apply
+
+# Same math setup as `render_latex`, so a formula that passes here also passes `build`.
+GATE_PREAMBLE = r"""\documentclass{article}
+\usepackage{mathtools}
+\usepackage{unicode-math}
+\setmathfont{TeX Gyre Termes Math}
+\AtBeginDocument{\renewcommand{\digamma}{\mathord{\text{\usefont{U}{msb}{m}{n}\symbol{"7A}}}}}
+\providecommand{\bm}[1]{\symbfit{#1}}
+\providecommand{\boldsymbol}[1]{\symbfit{#1}}
+\providecommand{\square}{\mdlgwhtsquare}
+\providecommand{\blacksquare}{\mdlgblksquare}
+\providecommand{\varnothing}{\emptyset}
+\providecommand{\lt}{<}
+\providecommand{\gt}{>}
+\providecommand{\argmax}{\operatorname*{argmax}}
+\providecommand{\argmin}{\operatorname*{argmin}}
+"""
+
+def compile_check(formulas: dict[str, str], macros: str = "") -> set[str]:
+    """Keys whose formula LuaLaTeX rejects (one batch run; bisected only on failure)."""
+    lua = platform_config.resolve_lualatex_bin()
+    if not lua:
+        raise RuntimeError("LuaLaTeX not found; cannot validate proposed formulas")
+
+    def ok(keys: list[str]) -> bool:
+        body = "\n".join(f"\\[ {formulas[k]} \\]" for k in keys)
+        tex = f"{GATE_PREAMBLE}{macros}\n\\begin{{document}}\n{body}\n\\end{{document}}\n"
+        with tempfile.TemporaryDirectory(prefix="audit-math-tex-") as tmp:
+            (Path(tmp) / "c.tex").write_text(tex, encoding="utf-8", newline="\n")
+            res = subprocess.run([str(lua), "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", "c.tex"],
+                                 cwd=tmp, env=platform_config.tex_env(Path(lua)), capture_output=True, timeout=240)
+            log = Path(tmp) / "c.log"
+            missing = log.is_file() and "Missing character" in log.read_text(encoding="utf-8-sig", errors="replace")
+        return res.returncode == 0 and not missing
+
+    def bisect(keys: list[str]) -> set[str]:
+        if not keys or ok(keys):
+            return set()
+        if len(keys) == 1:
+            return set(keys)
+        h = len(keys) // 2
+        return bisect(keys[:h]) | bisect(keys[h:])
+
+    if not ok([]):
+        raise RuntimeError("LuaLaTeX cannot compile an empty document with the math preamble")
+    return bisect(list(formulas))
+
+
+def _update_meta(path: Path, source: Path) -> None:
+    meta_path = Path(str(path) + ".meta.json")
+    if not meta_path.is_file():
+        return
+    meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+    meta.update(result="manual", reason="audit_math fix", date=str(date.today()),
+                source_hash=sha256_file(source), output_hash=sha256_file(path))
+    atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+
+
+def _split_token(paper_dir: Path, stem: str, para_index: int, old: str, new: str) -> bool:
+    """Swap every `old` IM token of one paragraph in the source and, if present, the translation."""
+    source = paper_dir / "sections" / f"{stem}.txt"
+    targets = [source] + [p for p in [paper_dir / "ja/parts" / f"{stem}.ja.txt"] if p.is_file()]
+    planned = []
+    for path in targets:
+        pieces = re.split(r"(\n\s*\n)", path.read_text(encoding="utf-8-sig"))
+        slots = [i for i in range(0, len(pieces), 2) if pieces[i].strip()]
+        if para_index >= len(slots) or f"⟦IM:{old}⟧" not in pieces[slots[para_index]]:
+            return False
+        pieces[slots[para_index]] = pieces[slots[para_index]].replace(f"⟦IM:{old}⟧", f"⟦IM:{new}⟧")
+        planned.append((path, "".join(pieces)))
+    for path, text in planned:
+        atomic_write_text(path, text)
+    if len(planned) > 1:
+        _update_meta(planned[1][0], source)
+    return True
+
+
+def apply_fixes(paper_dir: Path, data: dict, fixes: list[dict], items: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Write confirmed fixes. Returns (applied, not_applied)."""
+    equations, inline = data["equations"], data["inline"]
+    applied, failed = [], []
+    by_ref: dict[tuple, list[dict]] = defaultdict(list)
+    for f in fixes:
+        by_ref[(f["kind"], f["ref"])].append(f)
+    n_split = max([int(k.rsplit("_", 1)[1]) for k in inline if re.fullmatch(r"im_split_\d+", k)] or [0])
+    for (kind, ref), group in by_ref.items():
+        record = lambda f, **kw: {"kind": kind, "ref": ref, "page": f["page"], "old": f["latex"], "new": f["new"],
+                                  "note": f["note"], **kw}
+        same_fix = len({f["new"] for f in group}) == 1
+        total = sum(it["kind"] == kind and it["ref"] == ref for it in items)
+        if kind == "EQ":
+            if not same_fix:
+                failed += [record(f, reason="conflicting fixes for one equation") for f in group]
+                continue
+            equations[ref] = group[0]["new"]
+            applied.append(record(group[0]))
+        elif "table" in group[0]:
+            for sub in ("tables", "tables-ja"):
+                path = paper_dir / "rebuild" / sub / group[0]["table"]
+                if path.is_file():
+                    span = group[0]["span"]  # keep the legacy `$`...`$` backticks around the new formula
+                    new = f"`{group[0]['new']}`" if span.startswith("`") else group[0]["new"]
+                    atomic_write_text(path, path.read_text(encoding="utf-8-sig").replace(f"${span}$", f"${new}$"))
+            ja = paper_dir / "rebuild/tables-ja" / group[0]["table"]
+            if ja.is_file():
+                _update_meta(ja, paper_dir / "rebuild/tables" / group[0]["table"])
+            applied.append(record(group[0]))
+        elif same_fix and len(group) == total:
+            inline[ref] = group[0]["new"]
+            applied.append(record(group[0]))
+        else:  # only some readings differ: give those paragraphs their own IM id
+            for f in group:
+                occs = [o for o in data["uses"].get(ref, []) if o["page"] == f["page"]]
+                new_id = f"im_split_{n_split + 1:02d}"
+                done = [o for o in {(o["stem"], o["para"]) for o in occs}
+                        if _split_token(paper_dir, o[0], o[1], ref, new_id)]
+                if done:
+                    n_split += 1
+                    inline[new_id] = f["new"]
+                    applied.append(record(f, split_id=new_id, paragraphs=len(done)))
+                else:
+                    failed.append(record(f, reason="could not isolate the occurrence safely"))
+    for name, key, store in (("equations.json", "equations", equations), ("inline-math.json", "inline", inline)):
+        path = paper_dir / "rebuild" / name
+        if not path.is_file():
+            continue
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        target = raw[key] if key in raw else raw
+        if target != store:
+            target.update(store)
+            atomic_write_text(path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
+    return applied, failed
+
+
+def _write_stamp(paper_dir: Path, payload: dict) -> None:
+    payload = {"version": 1, "date": str(date.today()), **payload, "hashes": math_audit_hashes(paper_dir)}
+    path = paper_dir / "meta/math_audit.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def verify_tex_tags(paper_dir: Path, dry_run: bool = False) -> dict:
+    """Zero-token check for TeX-derived papers."""
+    pdf = find_source_pdf(paper_dir)
+    if pdf is None:
+        return {"mode": "tex-tags", "passed": False, "error": "SOURCE.txt does not point to a local PDF"}
+    eq_path = paper_dir / "rebuild/equations.json"
+    raw_eq = json.loads(eq_path.read_text(encoding="utf-8-sig")) if eq_path.is_file() else {}
+    equations = raw_eq.get("equations", raw_eq) if isinstance(raw_eq, dict) else {}
+    row_tags = raw_eq.get("row_tags", {}) if isinstance(raw_eq, dict) and isinstance(raw_eq.get("row_tags"), dict) else {}
+    ours: set[str] = set()
+    for key in equations:
+        if key in row_tags and isinstance(row_tags[key], list):
+            ours.update(str(t) for t in row_tags[key] if str(t).strip())
+            continue
+        a, _, b = key.partition("-")
+        ours.update(str(i) for i in range(int(a), int(b) + 1)) if a.isdigit() and b.isdigit() else ours.add(key)
+    with fitz.open(pdf) as doc:
+        printed = {str(h["num"]).strip("()") for h in pdf_tag_hits(doc)}
+    leftover = has_unconverted_tokens(paper_dir)
+    report = {"mode": "tex-tags", "equation_numbers": len(ours), "pdf_numbers": len(printed),
+              "only_in_json": sorted(ours - printed), "only_in_pdf": sorted(printed - ours),
+              "unconverted_tokens": leftover}
+    report["passed"] = not (ours ^ printed) and not leftover
+    if not dry_run:
+        _write_stamp(paper_dir, {"mode": "tex-tags", "passed": report["passed"], "report": report})
+    return report
+
+
+_PROMPT_DIGEST = sha256_text(SYSTEM_PROMPT)[:12]
+
+
+def _cache_key(pdf_sha256: str, model: str, it: dict) -> str:
+    return sha256_text(f"{_PROMPT_DIGEST}\0{pdf_sha256}\0{model}\0{it['kind']}\0{it['page']}\0{it['latex']}\0{it['context']}")
+
+
+def audit_math(paper_dir: Path, model: str = DEFAULT_MODEL, vision=None, dry_run: bool = False,
+               workers: int = 3, compiler=None, use_cache: bool = True) -> dict:
+    t0 = time.time()
+    paper_dir = Path(paper_dir).resolve()
+    if is_tex_source(paper_dir):
+        return verify_tex_tags(paper_dir, dry_run)
+    pdf = find_source_pdf(paper_dir)
+    if pdf is None:
+        raise RuntimeError("SOURCE.txt does not point to a readable local PDF")
+    compiler = compiler or compile_check
+    with fitz.open(pdf) as doc:
+        data = collect_items(paper_dir, doc)
+        items = data["items"]
+        head = {"mode": "vision", "model": model, "items": len(items),
+                "item_kinds": dict(Counter(it["kind"] for it in items)), "pages": sorted({it["page"] for it in items}),
+                "census_flagged": data["census_flagged"], "unlocated": data["unlocated"]}
+        if dry_run:
+            return {**head, "passed": False, "dry_run": True}
+        if vision is None:
+            vision = call_claude_vision
+        pdf_sha256 = sha256_file(pdf)
+        cache_path = paper_dir / "_scratch/math-audit/cache.json"
+        cache_store: dict[str, dict] = {}
+        if cache_path.is_file():
+            try:
+                raw_cache = json.loads(cache_path.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_cache, dict):
+                    cache_store = raw_cache
+            except ValueError:
+                cache_store = {}
+
+        reader = Reader(doc, model, vision, workers)
+        replies: dict[str, dict] = {}
+        pending_items: list[dict] = []
+        cached_hits = 0
+        for it in items:
+            reader.n += 1
+            it["id"] = f"m{reader.n:03d}"
+            cached = cache_store.get(_cache_key(pdf_sha256, model, it)) if use_cache else None
+            if isinstance(cached, dict) and verdict(cached) in ("ok", "source_erratum_suspect"):
+                replies[it["id"]] = {**cached, "id": it["id"]}
+                cached_hits += 1
+            else:
+                pending_items.append(it)
+
+        all_cached = bool(items) and not pending_items
+        if all_cached:
+            canaries, detail, recall = [], [], None
+        else:
+            canaries = make_canaries(items)
+            # Canaries are read in their own batch (mixed with a few real items) so they never share a call
+            # with the originals they were copied from.
+            refs = {c["ref"] for c in canaries}
+            fillers = [{k: v for k, v in it.items() if k != "id"} for it in items
+                       if it["page"] in {c["page"] for c in canaries} and it["ref"] not in refs][:5]
+            canary_batch = sorted(canaries + fillers, key=lambda it: (it["page"], it["ref"]))
+            batches = make_batches(pending_items) + ([canary_batch] if canary_batch else [])
+            replies.update(reader.read(batches))
+
+            detail = [{"mutation": c["mutation"], "page": c["page"], "original": c["original"], "planted": c["latex"],
+                       "detected": verdict(replies.get(c["id"])) == "mismatch",
+                       "note": (replies.get(c["id"]) or {}).get("diff_note", "")} for c in canaries]
+            recall = sum(d["detected"] for d in detail) / len(detail) if detail else 0.0
+
+        # A glyph misread once by the transcriber tends to recur, and the reader tends to wave the
+        # repeats through: re-read every other use of a replaced symbol with that fact as a hint.
+        swaps: set[str] = set()
+        for it in items:
+            r = replies.get(it["id"]) or {}
+            if verdict(r or None) == "mismatch" and r.get("fixed_latex"):
+                swaps |= symbol_swaps(it["latex"], str(r["fixed_latex"]))
+        suspects = [it for it in items if it["kind"] != "DROP_CHECK" and verdict(replies.get(it["id"])) == "ok"
+                    and swaps & set(_TOKEN.findall(it["latex"]))]
+        for it in suspects:
+            hit = ", ".join(sorted(swaps & set(_TOKEN.findall(it["latex"]))))
+            it["flags"] = it["flags"] + [f"elsewhere in this paper {hit} was a wrong symbol; compare that glyph shape"]
+        if suspects:
+            replies.update(reader.read(make_batches(suspects)))
+
+        trusted = all_cached or (bool(detail) and recall >= MIN_CANARY_RECALL)
+        if trusted and items:
+            for it in items:
+                ck = _cache_key(pdf_sha256, model, it)
+                r = replies.get(it["id"])
+                if verdict(r) in ("ok", "source_erratum_suspect"):
+                    cache_store[ck] = {k: val for k, val in r.items() if k != "id"}
+                else:
+                    cache_store.pop(ck, None)
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(cache_path, json.dumps(cache_store, ensure_ascii=False, indent=2) + "\n")
+
+        erratum, unresolved, proposed = [], [], []
+        for it in items:
+            r = replies.get(it["id"]) or {}
+            v = verdict(replies.get(it["id"]))
+            base = {"kind": it["kind"], "ref": it["ref"], "page": it["page"], "old": it["latex"],
+                    "printed": r.get("printed_latex"), "note": r.get("diff_note")}
+            if v == "source_erratum_suspect":
+                erratum.append(base)
+            elif v == "unreadable":
+                unresolved.append({**base, "reason": "unreadable or unanswered"})
+            elif v == "mismatch":
+                new = str(r.get("fixed_latex") or "").strip().strip("$").strip()
+                if it["kind"] == "DROP_CHECK":
+                    unresolved.append({**base, "reason": "dropped math; restore it by hand"})
+                elif not new or new == it["latex"]:
+                    unresolved.append({**base, "reason": "no replacement offered"})
+                elif hit := unsafe_tex(new):
+                    unresolved.append({**base, "reason": f"unsafe TeX primitive {hit!r}"})
+                else:
+                    proposed.append({**it, "new": new, "note": str(r.get("diff_note") or "")})
+
+        macro_file = paper_dir / "rebuild/macros.tex"
+        macros = macro_file.read_text(encoding="utf-8-sig") if macro_file.is_file() else ""
+        if macros and unsafe_tex(macros):
+            raise RuntimeError("rebuild/macros.tex contains unsafe TeX primitives")
+        broken = compiler({str(i): f["new"] for i, f in enumerate(proposed)}, macros) if proposed else set()
+        unresolved += [{"kind": f["kind"], "ref": f["ref"], "page": f["page"], "old": f["latex"], "new": f["new"],
+                        "reason": "replacement does not compile"} for i, f in enumerate(proposed) if str(i) in broken]
+        proposed = [f for i, f in enumerate(proposed) if str(i) not in broken]
+
+        # Second, independent reading of every replacement before it is written.
+        again = [{**{k: v for k, v in f.items() if k not in ("id", "new", "note", "latex")},
+                  "latex": f["new"], "from": f["id"]} for f in proposed]
+        second = reader.read(make_batches(again)) if again else {}
+        confirmed_ids = {a["from"] for a in again if verdict(second.get(a["id"])) == "ok"}
+        for f in proposed:
+            if f["id"] not in confirmed_ids:
+                a = next(a for a in again if a["from"] == f["id"])
+                unresolved.append({"kind": f["kind"], "ref": f["ref"], "page": f["page"], "old": f["latex"],
+                                   "new": f["new"], "note": f["note"], "reason": "second reading disagrees",
+                                   "second_note": (second.get(a["id"]) or {}).get("diff_note")})
+        confirmed = [f for f in proposed if f["id"] in confirmed_ids]
+
+    applied: list[dict] = []
+    if trusted and confirmed:
+        applied, failed = apply_fixes(paper_dir, data, confirmed, items)
+        unresolved += failed
+    elif confirmed:
+        unresolved += [{"kind": f["kind"], "ref": f["ref"], "page": f["page"], "old": f["latex"], "new": f["new"],
+                        "reason": "not written: canary recall too low"} for f in confirmed]
+    passed = trusted and not unresolved and not data["unlocated"]
+    costs = [c["cost_usd"] for c in reader.calls if c.get("cost_usd") is not None]
+    report = {**head, "passed": passed, "seconds": round(time.time() - t0, 1), "calls": len(reader.calls),
+              "cached_hits": cached_hits,
+              "input_tokens": sum(c.get("input_tokens", 0) for c in reader.calls),
+              "output_tokens": sum(c.get("output_tokens", 0) for c in reader.calls),
+              "cost_usd": round(sum(costs), 4) if costs else None,
+              "math_canary_recall": round(recall, 3) if recall is not None else None, "canaries": detail,
+              "symbol_sweep": {"symbols": sorted(swaps), "reread": [f"{s['kind']}:{s['ref']}" for s in suspects]}, "applied": applied,
+              "unresolved": unresolved, "source_erratum_suspects": erratum, "call_errors": reader.errors}
+    _write_stamp(paper_dir, {"mode": "vision", "model": model, "passed": passed, "math_canary_recall": recall,
+                             "applied": len(applied), "unresolved": len(unresolved),
+                             "unlocated": data["unlocated"]})
+    out = paper_dir / "_scratch/math-audit/report.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(out, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    report["report_file"] = str(out)
+    return report
+
+
+# ---------------------------------------------------------------- draft auto-fill (1-pass Vision)
+
+AUTO_FILL_SYSTEM_PROMPT = r"""You transcribe mathematical expressions from images of a printed academic PDF page.
+The images are overlapping tiles of the listed PDF page, each preceded by a label.
+For every item, locate the target on the page using `context` (>>>...<<< marks the spot; for kind "equation",
+find the display equation numbered with its equation number) and `raw_hint` as a rough hint only.
+Read the printed glyphs directly from the IMAGE.
+
+Rules:
+- action "math": return LaTeX in `latex` WITHOUT outer $ delimiters and WITHOUT \tag{...} or equation numbers.
+  Keep short English condition words inside math as English (e.g. \text{if }, \text{otherwise}, \text{for all }).
+  Use \mathrm{...} for clearly upright multi-letter subscript/superscript labels and upright transpose T.
+- action "text" (inline candidates only): ordinary prose words or plain numbers, not mathematics.
+- action "drop" (inline candidates only): running head, line number, or extraction debris to drop from prose.
+- action "unreadable": cannot read reliably from the image.
+
+Answer with ONLY a JSON array, one object per item:
+[{"id": "...", "action": "math" | "text" | "drop" | "unreadable", "latex": "..."}]
+Escape every backslash for JSON."""
+
+
+def _is_unresolved_draft_val(val) -> bool:
+    return val is None or (isinstance(val, str) and not val.strip())
+
+
+def _clean_autofill_latex(raw: str) -> str:
+    tex = raw.strip().strip("$").strip()
+    tex = re.sub(r"\s*\\tag\*?\{[^{}]*\}\s*", " ", tex).strip()
+    return tex.strip("$").strip()
+
+
+def auto_fill_draft(draft_dir: Path, *, model: str = AUTO_FILL_DEFAULT_MODEL, workers: int = 3, vision=None) -> dict:
+    """One-pass Vision auto-drafting of unresolved math-map candidates and numbered equations."""
+    draft_dir = Path(draft_dir).resolve()
+    validate_draft_dir(draft_dir)
+    summary_path = draft_dir / "summary.v2.json"
+    if not summary_path.is_file():
+        raise FileNotFoundError(f"draft is missing summary.v2.json: {draft_dir}")
+    summary = json.loads(summary_path.read_text(encoding="utf-8-sig"))
+    pdf_raw = summary.get("source_pdf") or summary.get("pdf") or ""
+    if not pdf_raw:
+        raise FileNotFoundError(f"summary.v2.json does not specify source_pdf/pdf: {summary_path}")
+    pdf_path = Path(str(pdf_raw)).expanduser()
+    if not pdf_path.is_absolute() and not pdf_path.is_file():
+        pdf_path = draft_dir / pdf_path
+    if not pdf_path.is_file():
+        raise FileNotFoundError(f"Source PDF not found: {pdf_path}")
+
+    blocks = json.loads((draft_dir / "blocks.json").read_text(encoding="utf-8-sig"))
+    candidates = json.loads((draft_dir / "math-candidates.v2.json").read_text(encoding="utf-8-sig"))
+
+    map_file = draft_dir / "math-map.json"
+    map_tpl = draft_dir / "math-map.template.json"
+    if map_file.is_file():
+        math_map = json.loads(map_file.read_text(encoding="utf-8-sig"))
+    elif map_tpl.is_file():
+        math_map = json.loads(map_tpl.read_text(encoding="utf-8-sig"))
+    else:
+        math_map = {
+            cid: {"latex": cand.get("auto_latex"), "raw": cand.get("raw", ""), "auto": bool(cand.get("auto_latex"))}
+            for cid, cand in candidates.items()
+        }
+
+    eq_file = draft_dir / "equations.json"
+    eq_tpl = draft_dir / "equations.template.json"
+    if eq_file.is_file():
+        raw_eq = json.loads(eq_file.read_text(encoding="utf-8-sig"))
+        eq_map = dict(raw_eq.get("equations", raw_eq)) if isinstance(raw_eq, dict) else {}
+    elif eq_tpl.is_file():
+        raw_eq = json.loads(eq_tpl.read_text(encoding="utf-8-sig"))
+        eq_map = dict(raw_eq.get("equations", raw_eq)) if isinstance(raw_eq, dict) else {}
+    else:
+        eq_map = {
+            blk["eq_number"]: None
+            for blk in blocks
+            if blk.get("kind") == "display" and blk.get("eq_number")
+        }
+
+    block_by_id = {b["id"]: b for b in blocks}
+    eq_block_idx: dict[str, int] = {}
+    for bi, blk in enumerate(blocks):
+        if blk.get("eq_number") is not None:
+            eq_key = str(blk["eq_number"])
+            if eq_key not in eq_block_idx or blk.get("kind") == "display":
+                eq_block_idx[eq_key] = bi
+
+    work_items: list[dict] = []
+    for cid, cand in candidates.items():
+        entry = math_map.get(cid)
+        val = entry.get("latex") if isinstance(entry, dict) else entry
+        if not _is_unresolved_draft_val(val):
+            continue
+        occs = cand.get("occurrences") or []
+        if not occs:
+            continue
+        occ = occs[0]
+        token = f"⟦MC:{cid}⟧"
+        text = block_by_id.get(occ.get("block"), {}).get("text", "")
+        at = text.find(token)
+        if at >= 0:
+            ctx = f"{text[max(0, at - 80):at]}>>>{token}<<<{text[at + len(token):at + len(token) + 80]}"
+        else:
+            ctx = text[:160]
+        work_items.append({
+            "id": f"MC:{cid}",
+            "kind": "display" if cand.get("is_display") else "inline",
+            "cid": cid,
+            "page": occ["page"],
+            "raw": cand.get("raw", ""),
+            "is_display": bool(cand.get("is_display")),
+            "context": ctx,
+        })
+
+    calls: list[dict] = []
+    filled_inline = 0
+    filled_equations = 0
+
+    with fitz.open(pdf_path) as doc:
+        tags: dict[str, int] | None = None
+        for eq_num, eq_val in eq_map.items():
+            if not _is_unresolved_draft_val(eq_val):
+                continue
+            eq_key = str(eq_num)
+            bi = eq_block_idx.get(eq_key)
+            if bi is not None:
+                blk = blocks[bi]
+                page = blk.get("page")
+                prev_txt = blocks[bi - 1].get("text", "")[-120:] if bi > 0 else ""
+                next_txt = blocks[bi + 1].get("text", "")[:120] if bi + 1 < len(blocks) else ""
+                ctx = f"{prev_txt} >>> ({eq_key}) {blk.get('text', '')} <<< {next_txt}".strip()
+                raw_hint = blk.get("text", "")
+            else:
+                if tags is None:
+                    tags = {}
+                    for h in pdf_tag_hits(doc):
+                        tags.setdefault(str(h["num"]).strip("()"), h["page"] + 1)
+                page = tags.get(eq_key.strip("()"))
+                ctx = f"display equation numbered ({eq_key})"
+                raw_hint = ""
+            if page is None or not (1 <= int(page) <= len(doc)):
+                continue
+            work_items.append({
+                "id": f"EQ:{eq_key}",
+                "kind": "equation",
+                "eq_num": eq_num,
+                "page": int(page),
+                "raw": raw_hint,
+                "is_display": True,
+                "context": ctx,
+            })
+
+        if work_items:
+            vision = vision or call_claude_vision
+            batches = make_batches(work_items)
+            tiles = {p: page_tiles(doc[p - 1]) for p in sorted({it["page"] for it in work_items})}
+
+            def _run_batch(batch: list[dict]) -> tuple[list[dict], dict | None]:
+                content: list[dict] = []
+                for page in sorted({it["page"] for it in batch}):
+                    for label, png in tiles[page]:
+                        content.append({"type": "text", "text": f"[PDF page {page}, {label}]"})
+                        content.append({"type": "image", "source": {
+                            "type": "base64", "media_type": "image/png",
+                            "data": base64.b64encode(png).decode()}})
+                listing = [{
+                    "id": it["id"],
+                    "kind": it["kind"],
+                    "page": it["page"],
+                    "is_display": it["is_display"],
+                    "raw_hint": it["raw"],
+                    "context": it["context"],
+                } for it in batch]
+                content.append({"type": "text", "text": "Items:\n" + json.dumps(listing, ensure_ascii=False, indent=1)})
+                try:
+                    text, usage = vision(model, AUTO_FILL_SYSTEM_PROMPT, content)
+                    return parse_reply(text), usage if isinstance(usage, dict) else None
+                except (RuntimeError, ValueError, subprocess.TimeoutExpired):
+                    return [], None
+
+            replies: dict[str, dict] = {}
+            with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+                for out, usage in ex.map(_run_batch, batches):
+                    if usage is not None:
+                        calls.append(usage)
+                    replies.update({str(r["id"]): r for r in out})
+
+            for it in work_items:
+                r = replies.get(it["id"])
+                if not r:
+                    continue
+                action = str(r.get("action") or "").strip().lower()
+                if it["kind"] == "equation":
+                    if action == "math":
+                        tex = _clean_autofill_latex(str(r.get("latex") or ""))
+                        if tex and not unsafe_tex(tex):
+                            eq_map[it["eq_num"]] = tex
+                            filled_equations += 1
+                    continue
+                cid = it["cid"]
+                new_val = None
+                if action == "math":
+                    tex = _clean_autofill_latex(str(r.get("latex") or ""))
+                    if tex and not unsafe_tex(tex):
+                        new_val = tex
+                elif action == "text":
+                    new_val = False
+                elif action == "drop":
+                    new_val = "drop"
+                if new_val is not None:
+                    if isinstance(math_map.get(cid), dict):
+                        math_map[cid] = {**math_map[cid], "latex": new_val, "auto": False}
+                    elif cid in math_map:
+                        math_map[cid] = new_val
+                    else:
+                        math_map[cid] = {"latex": new_val, "raw": candidates[cid].get("raw", ""), "auto": False}
+                    filled_inline += 1
+
+    atomic_write_text(map_file, json.dumps(math_map, ensure_ascii=False, indent=2) + "\n")
+    atomic_write_text(eq_file, json.dumps({"equations": eq_map}, ensure_ascii=False, indent=2) + "\n")
+
+    remaining_inline = sum(
+        _is_unresolved_draft_val(
+            math_map[cid].get("latex") if isinstance(math_map.get(cid), dict) else math_map.get(cid)
+        )
+        for cid in candidates
+    )
+    remaining_equations = sum(_is_unresolved_draft_val(v) for v in eq_map.values())
+    costs = [c["cost_usd"] for c in calls if c.get("cost_usd") is not None]
+    return {
+        "filled_inline": filled_inline,
+        "remaining_inline": remaining_inline,
+        "filled_equations": filled_equations,
+        "remaining_equations": remaining_equations,
+        "calls": len(calls),
+        "input_tokens": sum(c.get("input_tokens", 0) for c in calls),
+        "output_tokens": sum(c.get("output_tokens", 0) for c in calls),
+        "cost_usd": round(sum(costs), 4) if costs else None,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("paper_dir", type=Path)
+    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--workers", type=int, default=3)
+    ap.add_argument("--dry-run", action="store_true", help="census and page mapping only; no model calls")
+    ap.add_argument("--verify-tex-tags", action="store_true", help="zero-token check for TeX-derived papers")
+    ap.add_argument("--no-cache", action="store_true", help="ignore cached passed formulas and re-read all items")
+    configure_utf8_stdio()
+    a = ap.parse_args(argv)
+    if a.verify_tex_tags and not is_tex_source(a.paper_dir):
+        ap.error("--verify-tex-tags only applies to TeX-derived papers")
+    report = audit_math(a.paper_dir, model=a.model, dry_run=a.dry_run, workers=a.workers, use_cache=not a.no_cache)
+    print(json.dumps({k: v for k, v in report.items() if k not in ("canaries", "source_erratum_suspects")},
+                     ensure_ascii=False, indent=2))
+    return 0 if report["passed"] or a.dry_run else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

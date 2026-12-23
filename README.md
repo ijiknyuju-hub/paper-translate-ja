@@ -1,36 +1,47 @@
+対象読者: 人間
+
 # paper-translate-ja
 
-英語の学術論文（PDF または arXiv TeX ソース）を省略なく日本語へ全訳し，日本語学術組版 PDF（LuaLaTeX・`jlreq`・原ノ味フォント）と通読用 Markdown（Obsidian 互換）を同時に生成するツールと AI エージェント向けスキルです．Windows・macOS・Linux に対応しています．
+英語の数理・交通・OR・理工系論文（PDF または arXiv TeX ソース）を省略なく日本語へ全訳し、日本語学術組版 PDF（LuaLaTeX・`jlreq`・原ノ味フォント）と Obsidian 互換 Markdown ノートを自動生成するツールと AI エージェント向けスキルです。Windows 11・macOS・Linux に対応しています。
 
-## いちばん簡単な始め方（AI 主導セットアップ）
+## いちばん簡単な始め方
 
-ご自身でお使いの Claude Code（または Codex・Cursor などの AI エージェント）に，このリポジトリの URL を渡して次のように伝えてください．
+お使いの AI エージェント（Claude Code、Antigravity、Codex、Cursor など）に、このリポジトリの URL を渡して次のように伝えてください。
 
 ```text
-https://github.com/ijiknyuju-hub/paper-translate-ja を読んで，私の PC にセットアップしてください．
-作業フォルダや翻訳モデル（PLaMo ローカル / PLaMo API / Claude 直接翻訳）の選び方も，私の PC 環境を見ながら案内してください．
+https://github.com/ijiknyuju-hub/paper-translate-ja を読んで、私の PC に paper-ja スキルをセットアップしてください。
+不足しているものがあれば案内しながら進めてください。
 ```
 
-> **AI エージェント向け入口**：環境構築を主導するときは，まず [docs/setup-for-ai.md](docs/setup-for-ai.md) を読んで手順どおりに進めてください．
+AI エージェント向けの詳細手順は [docs/setup-for-ai.md](docs/setup-for-ai.md) にまとめてあります。
 
-## できること
+## 主な特徴
 
-- **PDF・TeX からの正確な抽出**：数式（インライン・番号付き本式）・見出し・定理・図・表を構造を保ったまま抽出し，一覧画像シートで数式誤認を防ぎます．
-- **3つの翻訳バックエンドに対応**
-  - **ローカル PLaMo 3 Translate（8B / 2B）**：手元の PC で自動起動・停止し，無料で高速に全訳します（8B はメモリ 12GB 以上推奨，2B は 8GB から動作）．
-  - **PLaMo 3 Translate 公式 API**：ローカル GPU や大容量メモリがない Windows ノート PC でも数十秒で全訳できます（`PLAMO_API_KEY` を設定）．
-  - **Claude / AI 直接翻訳**：PLaMo を導入せず，Claude Code 自身で全訳して同じ機械検査・組版パイプラインを通せます．
-- **日本語学術論文の自動組版**：`jlreq`・原ノ味フォント・`unicode-math`・全角句読点「，．」既定（`--punctuation ja` で「、。」へ切替可）で，長い数式の自動折り返しや横長表の縦型転置を含めて PDF を組み上げます．
-- **任意の作業フォルダと出力先**：作業フォルダ・出力先フォルダは毎回自由に指定でき，Obsidian Vault 連携もオプション（`--obsidian-vault` または環境変数 `PAPER_TRANSLATE_OBSIDIAN_VAULT`）で使えます．
-- **抜け漏れを防ぐ機械検査と独立監査**：段落数・数式プレースホルダ・表の数式・年号・要約防止の文字数比率を `verify --strict` で検証し，別スレッドまたは別モデルによる全段落監査を通過した稿だけハッシュ束縛で `reader_trust: high` に昇格できます．
+- 全文翻訳と数式保持
+  - 要約や抄訳ではなく、要旨・命題・証明・表・付録まで全文を翻訳し、インライン数式と番号付き数式をプレースホルダで保護します。
+- 原典画像による数式自動照合（`audit-math`）
+  - PDF 経路では原典ページ画像（220dpi）と抽出数式を突き合わせ、添字・アクセント記号・分数の転記ミスを自動補正して LuaLaTeX 構文検査まで通します。
+  - TeX 経路では `.tex` ソースから直接取り込み、原典 PDF がある場合は式番号を突合します。
+- 機械検査と意味監査（`verify`・`audit`）
+  - 段落数・数式プレースホルダ・表の数式・年号・要約防止の文字数比率を機械検査します。
+  - 意味逆転や抜け漏れを防ぐため、人工誤訳カナリアを含む訳文監査を実行します。2社以上の CLI にログインしていれば異社クロス検証（信頼度 `high`）、Claude Pro など1社契約の環境でも枠を抑えた Sonnet 中心の単一プロバイダ2パス検証（信頼度 `ai_checked`）が自動で選ばれます。
+- PLaMo 3 Translate 対応（API・ローカル両対応）
+  - 推奨の公式 API（`--backend api --jobs 4`）は GPU なしノート PC でも数分で全訳できます。`2027-01-31` までは無料試用枠 `plamo-3.0-translate-trial` が利用でき、終了後はデータ非保持の有料プランで `PLAMO_API_MODEL=plamo-3.0-translate` へ切り替えられます。
+  - 査読中の未公開原稿など外部サーバーへ送信できない論文は、手元の GGUF モデルを使う `--backend local` でオフライン翻訳できます。
+- 学術組版 PDF と Obsidian ノート同時出力
+  - `jlreq`・原ノ味フォント・`unicode-math`・全角句読点「，．」既定（`--punctuation ja` で「、。」へ切替可）で組版し、ノート冒頭および PDF 末尾の略語・英語表記一覧、折りたたみ記号表つきの `paper.ja.md`、再ビルドで上書きされない `notes.md` を出力します。
 
-## 手動でセットアップする場合
+## 手動セットアップ
 
-### Windows（PowerShell / コマンドプロンプト）
+### Windows
 
-1. このリポジトリをクローンするか ZIP で展開します．
-2. `setup\setup.bat` をダブルクリック（または PowerShell で `powershell -ExecutionPolicy Bypass -File .\setup\setup.ps1`）を実行します．
-3. Python 環境（`uv`）・軽量 TeX 環境（TinyTeX + 日本語組版パッケージ）・Claude Code スキル登録・1頁テスト PDF の組版確認まで自動で完了します．
+PowerShell またはコマンドプロンプトでリポジトリ直下を開き、次を実行します。ユーザー名に空白が含まれる環境では TinyTeX が自動で `C:\ProgramData\TinyTeX` に配置されます。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup\setup.ps1
+```
+
+Codex や Antigravity でも使う場合は `-SkillTarget both` を付けてください。
 
 ### macOS / Linux
 
@@ -40,47 +51,76 @@ cd paper-translate-ja
 bash setup/setup.sh
 ```
 
-## 使い方（セットアップ後）
+Codex や Antigravity でも使う場合は `bash setup/setup.sh --both` を実行してください。
 
-セットアップが終わったら，Claude Code で次のように頼むだけです．
+### PLaMo API キーの登録
 
-```text
-この PDF（C:\Users\...\paper.pdf）を paper-translate-ja スキルで日本語に全訳して，
-作業フォルダは C:\Users\...\translations\smith2024 にしてください．
-```
+チャット画面や設定ファイルにキーを直接貼り付けず、OS の安全な領域に登録します。
 
-CLI を直接使う場合の例（`uv run` 経由）：
+- macOS：`security add-generic-password -a "$USER" -s PLAMO_API_KEY -w`
+- Windows：スタートメニューから「環境変数」を開き、ユーザー環境変数に `PLAMO_API_KEY` を追加
+
+登録後、次を実行してすべて `[OK]` になれば準備完了です。
 
 ```bash
-# 環境診断と1頁テスト PDF の組版確認
-uv run python scripts/paper_translate_ja.py doctor --smoke-pdf
+uv run python scripts/paper_ja.py doctor --compile-check
+```
 
-# PDF から抽出 → 適用 → PLaMo 翻訳・検証・PDF/Markdown 生成
-uv run python scripts/paper_translate_ja.py extract paper.pdf ./work/smith2024/_scratch/draft
-uv run python scripts/paper_translate_ja.py apply ./work/smith2024/_scratch/draft ./work/smith2024 \
+## 使い方
+
+セットアップ後、AI エージェントに原典 PDF または arXiv の `.tex` パスを渡して次のように頼むだけです。
+
+```text
+この論文 /path/to/paper.pdf を paper-ja スキルで日本語に全訳してください。
+```
+
+CLI を直接実行する例：
+
+```bash
+# TeX ソースからの取り込み
+uv run python scripts/paper_ja.py ingest-tex ./src/main.tex ./work/smith2024
+
+# PDF からの抽出・適用（未解決数式は auto-fill で自動下書き充填可能）
+uv run python scripts/paper_ja.py extract paper.pdf ./work/smith2024/_scratch/draft
+uv run python scripts/paper_ja.py auto-fill ./work/smith2024/_scratch/draft
+uv run python scripts/paper_ja.py apply ./work/smith2024/_scratch/draft ./work/smith2024 \
   --map ./work/smith2024/_scratch/draft/math-map.json \
   --equations ./work/smith2024/_scratch/draft/equations.json \
   --sections ./work/smith2024/_scratch/draft/split.json \
   --title "論文の邦題" --citation "Smith, A. (2024)..."
-uv run python scripts/paper_translate_ja.py translate ./work/smith2024 --out ./output/smith2024
 
-# 既存訳の再組版のみ（句読点を「、。」にする場合は --punctuation ja）
-uv run python scripts/paper_translate_ja.py build ./work/smith2024 --out ./output/smith2024 --overwrite-edits
+# 数式照合 → PLaMo 翻訳・組版 → 訳文監査 → 最終ビルド
+uv run python scripts/paper_ja.py audit-math ./work/smith2024
+uv run python scripts/paper_ja.py translate ./work/smith2024 --backend api --jobs 4 --auto-glossary --out ./output/smith2024
+uv run python scripts/paper_ja.py audit ./work/smith2024 --stamp
+uv run python scripts/paper_ja.py build ./work/smith2024 --out ./output/smith2024 --overwrite-edits
+```
+
+Obsidian へ同期したい場合は `--out` の代わりに環境変数 `PAPER_JA_VAULT_DIR` を設定するか、`--vault-dir <Vault/papers>` を渡してください。
+
+## テストの実行
+
+```bash
+uv run python -B -m unittest discover -s tests -p "test_*.py"
 ```
 
 ## リポジトリ構成
 
 ```text
 paper-translate-ja/
-├── README.md                  # 利用者向け案内（本ファイル）
+├── README.md                  # 利用者向け案内
 ├── docs/setup-for-ai.md       # AI エージェント向け自動セットアップ手順書
-├── skill/                     # Claude Code / Codex / Cursor 用スキル本体
-├── scripts/                   # 抽出・翻訳・検証・LuaLaTeX・Markdown 単一 CLI 群
-├── setup/                     # Windows (setup.bat / setup.ps1)・macOS/Linux (setup.sh) 導入スクリプト
-├── tests/                     # クロスプラットフォーム動作確認テスト
+├── skill/                     # AI エージェント向けスキル本体（paper-ja）
+├── scripts/                   # 抽出・数式照合・翻訳・検証・監査・組版 CLI 群
+├── setup/                     # OS 別セットアップスクリプトとスキル同期ツール
+├── tests/                     # 単体・回帰テスト群
 └── pyproject.toml             # Python 依存定義（uv）
 ```
 
+## 注意事項
+
+査読中の未公開原稿など外部サーバーへ送信してはいけない原稿には、PLaMo API やクラウド監査 CLI を使わず、オフラインの `--backend local` のみを使用してください。
+
 ## ライセンス
 
-MIT License
+本リポジトリのコード・スキルは MIT License です。なお PDF 抽出で使用する実行時依存ライブラリ PyMuPDF は AGPL-3.0（または商用ライセンス）で提供されています。

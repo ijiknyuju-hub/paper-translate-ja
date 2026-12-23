@@ -1,24 +1,56 @@
-# 独立監査（`reader_trust: high` 昇格）と原典 errata
+# 訳文監査・信頼度ラベルと原典 errata の扱い
 
-機械検査と LuaLaTeX コンパイル成功は構文と個数一致だけを保証し，`Q^n` と `Q_n` の取り違えや否定・増減・条件の意味逆転は検出しない．`reader_trust: high` への昇格には，翻訳・編集と独立した監査者（別会社のモデルが使える環境なら別会社モデル，Claude のみの環境なら翻訳した会話とコンテキストを切り離した新しいサブエージェント・高推論）による次の2監査を完了する．
+機械検査（`verify --strict`）と LuaLaTeX コンパイル成功は構文・個数・数値・用語集一致だけを保証し、否定・増減・必要十分条件の意味逆転は検出しない。意味精度の保証には `audit` を通す。
 
-## 1. 独立監査者による数式照合と全段落意味監査
+配布や研究引用の前に、生成された `paper.ja.pdf` 内を `(?)`（未解決参照）と `\`（生の LaTeX 命令漏れ）で検索し、見つかれば取り込みまたはマクロ展開の不具合として直す。
 
-1. **数式の原典ページ画像照合**：原典 PDF を 200〜300dpi で書き出したページ画像と，出力された全番号付き式・インライン式・表の数値/単位を照合する（一覧シート画像には自動解決した記号が載らないため，必ずページ画像を使う）．添字の上下，`\bar` と `\tilde`，`\Psi` と `\Phi`，分母の範囲，不等号の向きを確認し，指摘箇所は `equations.json` / `inline-math.json` / `tables-ja/` を直して再ビルドする．
-2. **全段落の ID 台帳つき意味監査**：`verbatim_parts`（参考文献）を除く全段落について，段落 ID（`<stem>:1` 形式）を付けた `sections/*.txt` と `ja/parts/*.ja.txt` を監査者へ渡し，**全段落 ID ごとの `ok` / `mismatch` 判定**を返させて ID の欠落がないことを機械照合する．
-   - 重点確認項目：否定の脱落，大小・増減の逆転，`only` / `at least` / `respectively` の脱落，定義文の単なる `if` を勝手に必要十分条件（`iff`）へ強めていないか，率（rate）と時間（time）・早着と遅着の混同．
-   - 修正した段落・表は `adopt` で登録し，再度監査者で `ok` を確認する．
-3. 両監査の指摘が 0 件になったら，ハッシュ束縛スタンプを記録して出力を再ビルドする（以後，原文・訳文・表・図・数式・構造のどこかが1箇所でも変わると自動で `machine_checked` に戻る）．
+## 1. 監査モードと信頼度ラベル（`reader_trust`）
+
+`paper_ja.py` は訳文監査の状態（`prose_trust`）と数式照合の状態（`math_trust`）を分けて判定し、全体の `reader_trust` を決定する。
 
 ```bash
-$PY $S/paper_translate_ja.py mark-audited $P --reviewer "<監査モデルまたは監査スレッド名>"
-$PY $S/paper_translate_ja.py build $P --out <出力フォルダ> --overwrite-edits
+# 環境に応じた自動選択（2社ログイン済みなら cross、1社のみなら single）
+$PY "$S/paper_ja.py" audit "$P" --stamp
+
+# 上位モデルと異社検証を明示して high 昇格を狙う場合
+$PY "$S/paper_ja.py" audit "$P" --mode cross --llm claude --model claude-opus-5-6 \
+  --verifier-llm gemini --shards 4 --max-repair-rounds 1 --stamp
+
+# 1社契約メンバー（例：Claude Pro のみ）で明示実行する場合
+$PY "$S/paper_ja.py" audit "$P" --mode single --shards 4 --max-repair-rounds 1 --stamp
 ```
 
-## 2. 原論文の誤植・内部不整合（errata）
+| 経路 | 訳文監査（`prose_trust`） | 数式照合（`math_trust`） | 最終 `reader_trust` |
+|---|---|---|---|
+| PDF | 異社クロス検証合格（`verified`） | `audit-math` 合格（`verified`） | `high` |
+| TeX | 異社クロス検証合格（`verified`） | TeX 直取り込み・未変換トークン 0（`tex_direct` / `verified`） | `high` |
+| PDF / TeX | 1社独立検証合格（`ai_checked`） | 合格または未実施 | `ai_checked` |
+| PDF | 未実施（`audit.json` なし） | `audit-math` 合格（`verified`） | `ai_checked` |
+| PDF / TeX | スタンプ後に訳文・式・表・図を編集（`stale`） | 任意 | `machine_checked` |
+| PDF / TeX | 未実施 | 未実施 | `machine_checked` |
 
-原論文自体の誤植を翻訳ミスと混ぜたり，黙って式を書き換えたりしない．`$P/rebuild/STATUS.md` の `## 原論文 errata` に記録し，次の A/B/C から選ぶ．
+処理の仕組み：
 
-- **A. 原文どおり転記**：疑義はあるが著者の意図が確定できないとき．本文は PDF どおりとし，STATUS に疑義を残す．
-- **B. 補正＋注記**：前後の定義・導出から誤植と意図が一意に確定できるときだけ，補正後の式を載せ，本文に1文の注記と STATUS に原文・根拠を残す．
-- **C. 両方併記＋注記**：本文中で数値が食い違うとき，双方を残して整合する側を注記する．
+1. 段落と表行に秘匿連番 ID を振り、検出力確認用の人工誤訳（カナリア）を混入する。
+2. 1次監査モデルが並列（既定 `--shards 4`）で英日を照合し、`critical` / `major` の最小置換パッチを適用する（`minor` も適用するときは `--apply-minor`）。
+3. 検証パスを実行する：
+   - `cross`：1次とは別会社のモデルが、適用差分と長文 `ok` 段落の 10% 抜き取りを検証する。
+   - `single`：同一会社の別セッション（文脈を持たない独立呼び出し）が同じ差分＋抜き取り検証を行う（1社契約時の既定モデルは枠消費を抑える `claude-sonnet-5-6`）。`write_stamp` 内でベンダ一致を検査するため、同一会社では `high` は付与されず必ず `ai_checked` になる。
+4. 検証で残存指摘が出た項目だけを1回自動修復し（`--max-repair-rounds 1`）、未解決0・欠落0・カナリア検出率 100%・機械エラー0・検証残存0・`verify --strict` 合格のときだけ `meta/audit.json` にハッシュ束縛スタンプを書く。
+
+スタンプ後に訳文・数式・表・図を1箇所でも変更すると `prose_trust: stale` となって `machine_checked` に戻るため、変更後は再度 `audit --stamp` と `build --overwrite-edits` を実行する。
+
+## 2. `audit` や `audit-math` が通らないときの対処
+
+- **別会社 CLI の未ログインエラー**：`doctor` を実行して `unauthenticated` 表示を確認する。該当 CLI にログインするか（`agy login` / `codex login` / `claude auth login`）、1社契約環境なら `--mode single` を使う。
+- **`canary_recall < 1.0`（カナリア見逃し）**：1次モデルを上位モデル（`--model claude-opus-5-6` 等）に上げて再実行する。失敗時はパッチが本文へ書き込まれない安全設計になっている。
+- **`unresolved`・`missing_ids` が残る**：`$P/_scratch/audit-pack/audit_report_v2.json` の該当 ID を原文と見比べ、`$P/ja/parts/<stem>.ja.txt` を手で直して `$PY "$S/paper_ja.py" adopt "$P" <stem> --reason "<理由>"` で登録し、再実行する。
+- **`claude` 未契約環境での PDF 数式照合**：`audit-math` の画像照合は `claude` CLI を使用する。Gemini や Codex 単体契約で PDF 経路を使う場合は、原典 PDF ページ画像（200〜300dpi）と `rebuild/equations.json`・`rebuild/inline-math.json`（上下添字、`\bar` と `\tilde`、分母の範囲、不等号の向き）を目視または契約中のエージェントで照合する。
+
+## 3. 原論文の誤植・内部不整合（errata）
+
+原論文自体の誤植を翻訳ミスと混ぜたり、黙って式を書き換えたりしない。`$P/rebuild/STATUS.md`（なければ作成）の `## 原論文 errata` に記録し、次の A / B / C から選ぶ。
+
+- **A. 原文どおり転記**：疑義はあるが著者の意図が一意に確定できないとき（`audit-math` が `source_erratum_suspects` に分離したものを含む）。式は原典どおり残し、STATUS に疑義を記録する。
+- **B. 補正＋注記**：前後の定義・導出から誤植と本来の式が一意に確定できるときだけ、補正後の式を載せ、本文直後に1文の訳注と STATUS に原文・根拠を残す。
+- **C. 両方併記＋注記**：本文中で数値や記号が食い違うとき、双方を残して整合する側を注記する。

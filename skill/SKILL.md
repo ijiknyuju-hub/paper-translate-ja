@@ -1,73 +1,101 @@
 ---
-name: paper-translate-ja
-description: 英語の学術論文（PDFまたはTeX）を省略なく日本語に全訳し、LuaLaTeX組版PDFとMarkdownノートを生成する。論文の全訳、既存訳の再組版、セットアップ確認（doctor）で使う。
+name: paper-ja
+description: 学術論文（PDFまたはTeX）をPLaMo 3 Translate（APIまたはローカル8B）で日本語に全訳し、数式照合・意味監査を経てLuaLaTeX組版PDFとMarkdownノートを生成する。論文の全訳、既存訳の再組版、環境診断（doctor）で使う。
 ---
 
-# 論文全訳・日本語組版スキル
+# 論文全訳・組版スキル
 
-英語の数理・理工系・社会科学論文を全文和訳し，日本語学術組版 PDF（`paper.ja.pdf`・既定は全角句読点「，．」）と通読用 Markdown（`paper.ja.md`・`notes.md`）を指定の出力フォルダへ生成する．要約・抄訳・命題や付録の省略は行わない．
+英語の数理・交通・OR・理工系論文を全文和訳し、学術組版 PDF（`paper.ja.pdf`）と Obsidian 互換 Markdown ノート（`paper.ja.md`・`notes.md`）を出力する。既定の出力先は `$PAPER_JA_VAULT_DIR/<id>/`（未設定なら `~/Documents/Obsidian Vault/papers/<id>/`）で、任意のフォルダへ出すときは `--out <出力先>` を渡す。要約・抄訳・命題や付録の省略は行わない。
 
-- `$S`：このスキルに同梱の `scripts/`（例：`~/.claude/skills/paper-translate-ja/scripts` またはリポジトリの `scripts/`）
-- `$P`：任意の論文作業フォルダ（利用者が指定したパス．未指定なら `./work/<paper-id>` などを作って使う）
-- `$PY`：任意フォルダからそのまま動く `uv run --python 3.11 --with pymupdf --with pillow --with pylatexenc python`（リポジトリのルートにいる場合は `uv run python` でも可）
+- `$S`：このスキルの `scripts` フォルダ
+- `$P`：論文ごとの作業フォルダ（例：`./work/<id>`）
+- 呼び出しは `uv run --script "$S/paper_ja.py"` を基本とする（PEP 723 メタデータにより Python 3.11・`pymupdf`・`pillow` が自動解決される）。`uv` がない環境のみ、Python 3.11 以上（`$PY`）で `$PY "$S/paper_ja.py"` を実行する。
 
-初回や環境エラー時は先に `$PY $S/paper_translate_ja.py doctor --smoke-pdf` を実行する．
+査読中の未公開原稿など外部へ送信できない論文は、`--backend api` やクラウド監査 CLI を使わず `--backend local` のみで処理する。
+
+## 0. 初回診断と環境セットアップ（新しい PC・初回のみ）
+
+最初に `doctor` を実行し、`[NG]` が出た項目だけを揃える。
+
+```bash
+uv run --script "$S/paper_ja.py" doctor
+```
+
+| 項目 | セットアップ手順 |
+|---|---|
+| `uv` / Python 依存 | `uv` を導入すれば `uv run --script "$S/paper_ja.py"` が `pymupdf`・`pillow` を自動導入する（`uv` を使わない環境のみ `$PY -m pip install pymupdf pillow`） |
+| TinyTeX（LuaLaTeX） | macOS / Linux：`curl -fsSL https://yihui.org/tinytex/install-bin-unix.sh \| sh`<br>Windows（PowerShell）：`powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://tinytex.yihui.org/install-bin-windows.ps1 \| iex"`<br>導入後、`doctor` が示す `tlmgr install ...` を実行し、`uv run --script "$S/paper_ja.py" doctor --compile-check` で初回フォントキャッシュを作る |
+| `PLAMO_API_KEY` | 環境変数または OS 資格情報ストアに登録する（コマンド引数・ログ・共有ファイルにキー値を書かない）。<br>macOS：`security add-generic-password -a "$USER" -s PLAMO_API_KEY -w`<br>Windows：システムの「環境変数」→ ユーザー環境変数に `PLAMO_API_KEY` を追加 |
+| `PAPER_JA_VAULT_DIR` | Obsidian Vault 内の出力先フォルダの絶対パス（未設定時は `~/Documents/Obsidian Vault/papers`、Windows の OneDrive Documents も自動探索。Obsidian を使わない場合は `translate` / `build` に `--out <出力先>` を渡す） |
+| 監査 CLI | 契約中の CLI（`claude`、`agy`、`gemini`、`codex` のいずれか1つ以上）にログインする。1社のみログイン済みなら `single` モード、2社以上なら `cross` モードが自動選択される |
+| ローカル翻訳（任意） | オフラインや機密原稿用。LM Studio 等で PLaMo 3 Translate 8B GGUF と `llama-server` を配置（非標準パスは `PLAMO_GGUF_PATH`・`PLAMO_LLAMA_SERVER`） |
+
+完了条件：`uv run --script "$S/paper_ja.py" doctor --compile-check` が終了コード 0 を返すこと。
 
 ## 手順
 
-### 1. 原典確認と抽出・適用
+### 1. 原典確認と取り込み（TeX 優先 / PDF 抽出）
 
-1. 原典 PDF 第1頁を目視し，意図した論文と題名・著者・年・DOI が一致することを確かめて `$P/SOURCE.txt` に絶対パスを書く．上付き脚注番号（`2013¹²`）は月日ではなく脚注 `[12]` として扱う．
-2. `.tex` ソースが取れるなら `ingest-tex` を優先し，PDF のみなら `extract` を実行する．
-
-```bash
-$PY $S/paper_translate_ja.py ingest-tex <main.tex> $P
-# または PDF のみの場合
-$PY $S/paper_translate_ja.py extract <paper.pdf> $P/_scratch/draft
-```
-
-3. PDF 経路では `$P/_scratch/draft/sheets/*.png` を目視し，次を揃えてから `apply` を実行する．
-   - `math-map.json`：`math-map.template.json` を写し，`latex: null` の項目を埋める（式でない通常文字は `false`，不要な抽出ゴミ断片は `"drop"`）．
-   - `equations.json`：`equations.template.json` を写し，全番号付き式を埋める．
-   - `split.json`：`split.template.json` から著者所属や文途中の誤分割を除き，`00-front`・本物の章見出し・`99-references` だけを残す．
-   - `--title` と `--citation`：邦題と書誌文字列を渡す．
+1. 原典 PDF 第1頁で題名・著者・年・DOI を確かめる。上付き脚注番号（`2013¹²`）は月日ではなく脚注 `[12]` として扱う。
+2. `.tex` ソースが入手できる論文は `ingest-tex` を優先する（既刊 PDF に公開 arXiv 版があるか調べる場合は `uv run --script "$S/paper_ja.py" check-arxiv <paper.pdf>`）。TeX 経路でも参照用の原典 PDF が手元にあれば、その絶対パスを `$P/SOURCE.txt` に1行書いておくと次段の式番号突合が使える。
 
 ```bash
-$PY $S/paper_translate_ja.py apply $P/_scratch/draft $P \
-  --map $P/_scratch/draft/math-map.json --equations $P/_scratch/draft/equations.json \
-  --sections $P/_scratch/draft/split.json --title "<邦題>" --citation "<書誌>"
+uv run --script "$S/paper_ja.py" ingest-tex <main.tex> "$P"
+# PDF のみの場合
+uv run --script "$S/paper_ja.py" extract <paper.pdf> "$P/_scratch/draft"
 ```
 
-4. 図表と用語集を揃える：表は `$P/rebuild/tables/table-<k>.tsv`，図は `$P/figures/fig-<k>.png` に置き，`$P/sections/*.txt` 内の表本体を単独段落 `⟦TABLE:k⟧` に，図の挿入位置を単独段落 `⟦FIG:k⟧` に替える．主要術語は `$P/rebuild/glossary.json`（`{"terms": {"en": "ja"}}` 形式）に登録する．
-
-完了条件：`apply` がエラーなく完了し，すべての図表ファイルに対応する `⟦TABLE:k⟧`・`⟦FIG:k⟧` が `sections/` に置かれていること．
-
-### 2. 翻訳・機械検証・組版ビルド
-
-環境に応じて **方法 A（PLaMo 自動翻訳）** または **方法 B（AI 直接翻訳）** のどちらかを使う．出力先は `--out <任意フォルダ>`（未指定時は `$P/output`），Obsidian 連携時は `--obsidian-vault <Vault/papers>` を渡す．句読点を「、。」にしたいときだけ `--punctuation ja` を付ける．
-
-#### 方法 A：PLaMo 3 Translate（ローカル 8B/2B または公式 API）
+3. PDF 経路では `extract` 直後に `uv run --script "$S/paper_ja.py" auto-fill "$P/_scratch/draft"` で未解決候補と番号付き式を1パス自動下書き充填できる。続けて `$P/_scratch/draft/sheets/*.png` と原典ページを見て残余箇所と次の3ファイルを整えてから `apply` を実行する（`apply` は `$P/SOURCE.txt` が未作成なら原典 PDF パスを自動記録する）。数式内の短い英語条件句（`\text{if }`、`\text{otherwise}`、`\text{for all }` 等）は数式 JSON に英語のまま転記する。
+   - `math-map.json`：`math-map.template.json` を写し、`latex: null` を埋める（通常文字は `false`、抽出ゴミ断片は `"drop"`）。
+   - `equations.json`：`equations.template.json` を写し、全番号付き式を埋める。
+   - `split.json`：`split.template.json` から著者所属や文途中の誤分割を除き、`00-front`・本物の章見出し・`99-references` だけを残す。
 
 ```bash
-$PY $S/paper_translate_ja.py translate $P --out <出力フォルダ>
-# ローカル 2B を使うとき：--backend local --size 2b
-# 公式 API を使うとき：--backend api（環境変数 PLAMO_API_KEY が必要）
+uv run --script "$S/paper_ja.py" apply "$P/_scratch/draft" "$P" \
+  --map "$P/_scratch/draft/math-map.json" \
+  --equations "$P/_scratch/draft/equations.json" \
+  --sections "$P/_scratch/draft/split.json" \
+  --title "<邦題>" --citation "<書誌>"
 ```
 
-#### 方法 B：Claude など現在の AI 自身が直接翻訳する（PLaMo 不要）
+4. 図表を揃える：表は `$P/rebuild/tables/table-<k>.tsv`、図は `$P/figures/fig-<k>.png` に置き、`$P/sections/*.txt` 内の表本体を単独段落 `⟦TABLE:k⟧` に、図の挿入位置を単独段落 `⟦FIG:k⟧` に替える。主要術語や図中の英語略語は `$P/rebuild/glossary.json` に登録できる（自動生成を使う場合は手順3の `--auto-glossary` に任せてよい）。
 
-1. `verbatim_parts`（参考文献）以外の各 `$P/sections/<stem>.txt` を段落数・プレースホルダ `⟦IM:...⟧` / `⟦EQ:...⟧` / `⟦TABLE:...⟧` / `⟦FIG:...⟧` を完全に保ったまま日本語へ全訳し，`$P/ja/parts/<stem>.ja.txt` に書く（参考文献はそのままコピー）．表があれば `$P/rebuild/tables/table-<k>.tsv` を訳して `$P/rebuild/tables-ja/table-<k>.tsv` に書く（`$...$` 数式セルは改変しない）．
-2. 訳した各パートと表を `adopt` で整合検証・登録し，`verify --strict` と `build` を実行する．
+完了条件：`ingest-tex` または `apply` がエラーなく完了し、すべての図表ファイルに対応する `⟦TABLE:k⟧`・`⟦FIG:k⟧` が `sections/` に置かれていること。
+
+### 2. 数式の原典照合（翻訳の前に実行）
 
 ```bash
-$PY $S/paper_translate_ja.py adopt $P <stem> --reason "AI direct translation"
-$PY $S/paper_translate_ja.py adopt $P table-1 --reason "AI direct table translation"
-$PY $S/paper_translate_ja.py verify $P --strict
-$PY $S/paper_translate_ja.py build $P --out <出力フォルダ> --overwrite-edits
+uv run --script "$S/paper_ja.py" audit-math "$P"
 ```
 
-完了条件：`verify $P --strict` と LuaLaTeX 組版がともに `ok: true`（文字欠落 0 件）で，出力フォルダに `paper.ja.pdf` と `paper.ja.md` が生成されていること（この時点の `reader_trust` は `machine_checked`）．
+- PDF 経路：`claude` が 220dpi 原典ページ画像と全数式を照合し、転記誤りを自動修正・LuaLaTeX 構文検査して `meta/math_audit.json` に記録する（`claude` 未契約環境での手動照合手順は [references/audit-and-errata.md](references/audit-and-errata.md) を参照）。
+- TeX 経路：モデルを呼ばず、`equations.json` の式番号と `$P/SOURCE.txt` の原典 PDF を突き合わせる。
+- 終了コードが 0 以外のときは `$P/_scratch/math-audit/report.json` の `unresolved`・`unlocated` を原典で確かめて修正し、再実行する。`source_erratum_suspects` は原論文側の誤植疑いのため勝手に書き換えず記録に残す。
 
-### 3. 独立監査と原論文 errata
+完了条件：`audit-math` が終了コード 0。
 
-研究引用向けに `reader_trust: high` へ昇格させるとき，または原論文に式の誤植・不整合が見つかったときは，[references/audit-and-errata.md](references/audit-and-errata.md) に従う．
+### 3. PLaMo 自動翻訳・機械検証・組版ビルド
+
+```bash
+uv run --script "$S/paper_ja.py" translate "$P" --backend api --jobs 4 --auto-glossary
+# Obsidian を使わず任意フォルダへ出す場合：--out ./output/<id>
+# 手修正を採るとき：uv run --script "$S/paper_ja.py" adopt "$P" <stem> --reason "<理由>"
+# 既存訳の再組版のみ：uv run --script "$S/paper_ja.py" build "$P" --overwrite-edits
+```
+
+- `--backend`：`api` は PLaMo 公式 API（`--jobs 4` 並列）、`local` は手元の GGUF、`auto` はローカル GGUF が揃えば `local`、なければ `api`。無料試用モデル `plamo-3.0-translate-trial` は `2027-01-31` 終了予定のため、終了後は有料データ非保持プランで環境変数 `PLAMO_API_MODEL=plamo-3.0-translate` を設定するか `--backend local` を使う（モデル名やバックエンドを切り替えても既存の未編集訳はキャッシュが効き再翻訳されない）。
+- `--auto-glossary`：`$P/rebuild/glossary.json` が未作成のとき、要旨と冒頭節から原文実在フィルタつきの用語集を自動生成する。大文字略語（`VOT`, `RP`, `SAV` 等）は図表の英語ラベルと対応付けられるよう本文では略語のまま維持し、`label_ja` / `expansion_en` からノート冒頭および PDF 末尾の「略語・英語表記一覧」を自動生成する。
+
+完了条件：`verify "$P" --strict` と LuaLaTeX 組版がともに `ok: true` で、出力先に `paper.ja.pdf` と `paper.ja.md` が生成されていること（この時点の `reader_trust` は `machine_checked` または `ai_checked`）。
+
+### 4. 訳文監査・信頼度スタンプ
+
+```bash
+uv run --script "$S/paper_ja.py" audit "$P" --stamp
+uv run --script "$S/paper_ja.py" build "$P" --overwrite-edits
+```
+
+- `--mode auto`（既定）：ログイン済みの監査 CLI が2社以上あれば異社クロス検証 `cross` を実行し（数式照合と合わせて `reader_trust: high`）、1社のみ（例：Claude Pro 単体契約）なら枠消費を抑える `claude-sonnet-5-6` 既定の独立2パス検証 `single` を自動選択して `reader_trust: ai_checked` を記録する。モデルを明示する場合は `--llm claude --model claude-opus-5-6 --verifier-llm gemini` のように渡す。
+- `audit` が終了コード 0 以外のとき、または原論文自体に数式の誤植・不整合が見つかったときは [references/audit-and-errata.md](references/audit-and-errata.md) に従う。
+
+完了条件：`audit` が終了コード 0 で、最終 `build` 後の `paper.ja.md` が環境に応じた目標信頼度（2社環境は `high`、1社環境は `ai_checked`）になっていること。
