@@ -539,7 +539,7 @@ class MdFlavorGfmTest(_Tmp):
             (paper / sub).mkdir(parents=True)
         pdf = paper / "source.pdf"
         with fitz.open() as d:
-            d.new_page().insert_text((50, 50), "Dummy PDF")
+            d.new_page().insert_text((50, 50), "This is a valid vector PDF test page with sufficient text characters for verify.")
             d.save(pdf)
         (paper / "SOURCE.txt").write_text(str(pdf) + "\n", encoding="utf-8")
         (paper / "meta/page_map.json").write_text(
@@ -581,12 +581,14 @@ class MdFlavorGfmTest(_Tmp):
         md_obs = render_obsidian.render_obsidian_markdown(doc)
         md_gfm = render_obsidian.render_obsidian_markdown(doc, md_flavor="gfm")
 
-        # Obsidian default still uses callouts & local file:// link
+        # Obsidian default still uses callouts and never leaks local file:// URLs
         self.assertIn("> [!abstract] 要旨", md_obs)
         self.assertIn("> [!tip] 命題 1", md_obs)
         self.assertIn("> [!note]- 証明", md_obs)
         self.assertIn("> [!example] 表 1: パラメータ", md_obs)
-        self.assertIn("file://", md_obs)
+        self.assertNotIn("file://", md_obs)
+        self.assertNotIn("./source.pdf", md_obs)
+        self.assertIn("[原典PDF](./source.pdf)", render_obsidian.render_obsidian_markdown(doc, has_source_pdf=True))
 
         # GFM flavor emits zero Obsidian callouts and omits file:// link
         for tok in ("[!tip]", "[!abstract]", "[!quote]", "[!info]", "[!note]", "[!example]", "file://"):

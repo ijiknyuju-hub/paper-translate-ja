@@ -244,7 +244,7 @@ class AuditMathTest(unittest.TestCase):
             items = am.collect_items(self.paper, doc)["items"]
         pdf_hash = am.sha256_file(self.paper / "source.pdf")
         eq2_item = next(it for it in items if it["kind"] == "EQ" and it["ref"] == "2")
-        eq2_key = am._cache_key(pdf_hash, am.DEFAULT_MODEL, eq2_item)
+        eq2_key = am._cache_key(pdf_hash, am.resolve_audit_math_model(None), eq2_item)
         cache_path = self.paper / "_scratch/math-audit/cache.json"
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(json.dumps({eq2_key: {"status": "ok", "diff_note": "", "printed_latex": "", "fixed_latex": ""}}),

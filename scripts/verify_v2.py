@@ -14,7 +14,7 @@ from arxiv_tex_ingest import collect_macros, strip_comments
 
 from auto_glossary import apply_source_typos, load_glossary_data, term_matches, term_pattern
 from common import (INLINE_DOLLAR_RE, extract_cell_math_spans, find_source_pdf,
-                    strip_cell_math_spans, strip_digit_commas)
+                    sha256_bytes, sha256_file, sha256_text, strip_cell_math_spans, strip_digit_commas)
 from paper_ir import is_reference_stem, load_paper_document
 from render_latex import render_latex_document
 from render_obsidian import render_obsidian_markdown
@@ -25,16 +25,34 @@ PLACEHOLDER_RE = re.compile(r"⟦(?:EQ|IM|TABLE|FIG):[A-Za-z0-9._-]+⟧")
 
 
 RAW_TEX_RE = re.compile(
-    r"\\(?:begin|end)\{(?:figure|table|tabular[xy]?)\*?\}|\\(?:begin|end)\{[A-Z][A-Za-z]*\*?\}"
-    r"|\\(?:begin|end)(?=[A-Z])[A-Za-z]+|\\includegraphics(?![A-Za-z])|\\makecell(?![A-Za-z])|\\penalty\s*-?\d+|\(\?\)"
+    r"\\(?:begin|end)(?:\{[A-Za-z]+\*?\}|[A-Za-z]{3,})"
+    r"|\\includegraphics(?![A-Za-z])|\\makecell(?![A-Za-z])|\\penalty\s*-?\d+|\(\?\)"
     r"|\\(?:eqref|ref|Cref|cref|autoref|cite[a-z]*)\*?\{[^{}]*\}"
 )
 # Leftovers that must not survive even in verbatim reference lists.
 REF_LEAK_RE = re.compile(r"\\(?:begin|end)(?=[A-Z])[A-Za-z]+|\\makecell(?![A-Za-z])|\\penalty\s*-?\d+|\(\?\)")
 YEAR_RE = re.compile(r"(?<![0-9A-Za-z])(?:19|20)\d{2}[a-z]?(?![0-9A-Za-z])")
 NUM_RE = re.compile(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?![A-Za-z0-9_])")
+SIGNED_NUM_RE = re.compile(r"(?<![A-Za-z0-9_.])[-−]?\d+(?:\.\d+)?(?![A-Za-z0-9_])")
 MATH_DAMAGE_RE = re.compile(r"\\tilde\{\s*\}|\\hat\{\s*\}|\\bar\{\s*\}|\\frac\{\s*,|⟦MC:")
 JA_CHAR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+_ENGLISH_PROSE_VERB_RE = re.compile(
+    r"\b(?:is|are|was|were|be|been|being|have|has|had|do|does|did|can|could|may|might|must|shall|should|will|would|"
+    r"show|shows|shown|prove|proves|proved|assume|assumes|consider|considers|define|defines|obtain|obtains|"
+    r"find|finds|found|use|uses|used|study|studies|present|presents|compare|compares|suggest|suggests|"
+    r"imply|implies|hold|holds|satisfy|satisfies|follow|follows|denote|denotes|let|suppose|observe|note|see|"
+    r"that|which|where|when|because|although|however|therefore|thus)\b",
+    re.I,
+)
+_AFFIL_META_RE = re.compile(
+    r"(?:@|https?://|www\.|\b(?:University|Univ\.?|Department|Dept\.?|Institute|Institution|School\s+of|"
+    r"Faculty\s+of|College\s+of|Center\s+for|Centre\s+for|Laboratory|Avenue|Street|Road|Boulevard|"
+    r"U\.?S\.?A\.?|U\.?K\.?|Hong\s+Kong|California|Washington|Massachusetts|Corresponding\s+author|"
+    r"E-?mail|JEL|Keywords?)\b)",
+    re.I,
+)
+_NAME_CONNECTORS = frozenset({"and", "of", "de", "van", "von", "la", "le", "da", "del", "al", "et"})
+FRONTMATTER_RE = re.compile(r"\A---\r?\n[\s\S]*?\r?\n---(?:\r?\n|\Z)")
 _THM_KIND_CANON = {"注釈": "注", "備考": "注"}
 _NUMBERED_THM_HEAD_RE = re.compile(
     r"^(定理|命題|補題|系|仮定|定義|注釈|備考|注|例|主張|事実|予想|仮説|性質|条件|観察)\s*"
@@ -208,10 +226,38 @@ ACRONYM_DEF_RE = re.compile(r"\(([A-Z]{2,8}?)s?\)")
 ROMAN_RE = re.compile(r"[IVX]+")
 
 
+def _extract_signed_numbers(text: str) -> Counter:
+    cleaned = strip_digit_commas(strip_cell_math_spans(PLACEHOLDER_RE.sub("", text)))
+    return Counter(tok.replace("−", "-") for tok in SIGNED_NUM_RE.findall(cleaned))
+
+
+def is_bibliographic_meta_para(en_text: str, stem: str = "") -> bool:
+    """True for legitimate untranslated English author/affiliation/contact metadata lines."""
+    plain = strip_cell_math_spans(PLACEHOLDER_RE.sub("", en_text)).strip()
+    no_urls = re.sub(r"(?:https?://|www\.)\S+|\S+@\S+", " ", plain, flags=re.I)
+    words = re.findall(r"[A-Za-z]{2,}", no_urls)
+    if _ENGLISH_PROSE_VERB_RE.search(no_urls):
+        return False
+    low_stem = stem.lower()
+    if (low_stem.startswith("00-") or "front" in low_stem or "abstract" in low_stem) and len(words) <= 25:
+        return True
+    if _AFFIL_META_RE.search(plain) and len(words) <= 35:
+        return True
+    if words and len(words) <= 20:
+        non_conn = [w for w in words if w.lower() not in _NAME_CONNECTORS]
+        if non_conn and all(w[0].isupper() for w in non_conn):
+            return True
+    return False
+
+
+_is_bibliographic_meta_para = is_bibliographic_meta_para
+
+
 def validate_obsidian_math(md_text: str, macros: dict) -> list[str]:
     """Inline `$...$` split across lines, and `macros.tex` commands that were left unexpanded in math."""
     problems: list[str] = []
-    bare = re.sub(r"`[^`\n]*`|\\\$", "¤", md_text)  # `$\$$` must not turn into `$$`
+    body = FRONTMATTER_RE.sub("", md_text, count=1)
+    bare = re.sub(r"`[^`\n]*`|\\\$", "¤", body)  # `$\$$` must not turn into `$$`
     display = DISPLAY_BLOCK_RE.findall(bare)
     inline_only = DISPLAY_BLOCK_RE.sub("", bare)
     split = [ln.strip()[:60] for ln in inline_only.splitlines() if ln.count("$") % 2]
@@ -318,6 +364,7 @@ def verify_paper(paper_dir: Path, strict: bool = False) -> dict:
         verbatim_stems = set(pm.get("verbatim_parts", []))
 
     checked_pairs = 0
+    numeric_mismatches: list[dict] = []
     if sec_dir.is_dir() and ja_dir.is_dir():
         for en_file in sorted(sec_dir.glob("*.txt")):
             stem = en_file.stem
@@ -339,11 +386,23 @@ def verify_paper(paper_dir: Path, strict: bool = False) -> dict:
             if meta_p.is_file():
                 try:
                     mdata = json.loads(meta_p.read_text(encoding="utf-8-sig"))
-                    miss_nums = _drop_comma_only(mdata.get("missing_numeric_literals"), en_txt, ja_txt)
-                    if isinstance(miss_nums, dict) and miss_nums:
-                        warnings.append(f"{stem}: missing numeric literals in translation: {dict(list(miss_nums.items())[:8])}")
-                    elif isinstance(miss_nums, list) and miss_nums:
-                        warnings.append(f"{stem}: missing numeric literals in translation: {miss_nums[:8]}")
+                    if isinstance(mdata, dict):
+                        src_hash = mdata.get("source_hash")
+                        if isinstance(src_hash, str) and src_hash:
+                            valid_hashes = {
+                                sha256_text(en_txt),
+                                sha256_file(en_file),
+                                sha256_bytes(en_file.read_bytes()),
+                            }
+                            if src_hash not in valid_hashes:
+                                errors.append(
+                                    f"{stem}: sections/{en_file.name} modified after translation (source_hash mismatch)"
+                                )
+                        miss_nums = _drop_comma_only(mdata.get("missing_numeric_literals"), en_txt, ja_txt)
+                        if isinstance(miss_nums, dict) and miss_nums:
+                            warnings.append(f"{stem}: missing numeric literals in translation: {dict(list(miss_nums.items())[:8])}")
+                        elif isinstance(miss_nums, list) and miss_nums:
+                            warnings.append(f"{stem}: missing numeric literals in translation: {miss_nums[:8]}")
                 except (json.JSONDecodeError, OSError):
                     pass
 
@@ -362,6 +421,28 @@ def verify_paper(paper_dir: Path, strict: bool = False) -> dict:
                 msg = f"{stem}: placeholder mismatch missing={dict(diff_missing)} extra={dict(diff_extra)}"
                 (errors if strict else warnings).append(msg)
 
+            # A3: Untranslated English paragraph / whole-section check (always errors, even when strict=False)
+            untranslated_para_count = 0
+            for p_idx, jp in enumerate(ja_paras, 1):
+                jp_plain = strip_cell_math_spans(PLACEHOLDER_RE.sub("", jp)).strip()
+                if not jp_plain or JA_CHAR_RE.search(jp_plain):
+                    continue
+                no_urls = re.sub(r"(?:https?://|www\.)\S+|\S+@\S+", " ", jp_plain, flags=re.I)
+                en_words = re.findall(r"[A-Za-z]{2,}", no_urls)
+                if len(en_words) >= 4 and not _is_bibliographic_meta_para(jp, stem):
+                    untranslated_para_count += 1
+                    errors.append(
+                        f"{stem}:{p_idx}: untranslated English paragraph ({len(en_words)} English words, 0 Japanese chars)"
+                    )
+            en_sec_words = re.findall(
+                r"[A-Za-z]{2,}",
+                re.sub(r"(?:https?://|www\.)\S+|\S+@\S+", " ", strip_cell_math_spans(PLACEHOLDER_RE.sub("", en_txt)), flags=re.I),
+            )
+            ja_sec_chars = len(JA_CHAR_RE.findall(strip_cell_math_spans(PLACEHOLDER_RE.sub("", ja_txt))))
+            if len(en_sec_words) >= 20 and ja_sec_chars == 0 and untranslated_para_count == 0:
+                if any(not _is_bibliographic_meta_para(jp, stem) for jp in ja_paras):
+                    errors.append(f"{stem}: untranslated English section ({len(en_sec_words)} EN words, 0 Japanese chars)")
+
             if len(en_paras) == len(ja_paras):
                 eligible = 0
                 ok_len = 0
@@ -378,21 +459,82 @@ def verify_paper(paper_dir: Path, strict: bool = False) -> dict:
                     elif len(ep_toks) >= 2 and ep_toks != jp_toks:
                         warnings.append(f"{stem}:{p_idx}: placeholder order changed EN={ep_toks} vs JA={jp_toks}")
 
-                    ep_plain = PLACEHOLDER_RE.sub("", ep).strip()
+                    # B3: Paragraph-level Counter citation year check
+                    e_no_ph = strip_cell_math_spans(PLACEHOLDER_RE.sub("", ep))
+                    j_no_ph = strip_cell_math_spans(PLACEHOLDER_RE.sub("", jp))
+                    en_years = Counter(YEAR_RE.findall(e_no_ph))
+                    ja_years = Counter(YEAR_RE.findall(j_no_ph))
+                    miss_years = en_years - ja_years
+                    extra_years = ja_years - en_years
+                    if miss_years:
+                        msg = f"{stem}:{p_idx}: citation years in EN missing in JA: {dict(miss_years)}"
+                        (errors if strict else warnings).append(msg)
+                    if extra_years:
+                        msg = f"{stem}:{p_idx}: unexpected citation years in JA: {dict(extra_years)}"
+                        (errors if strict else warnings).append(msg)
+
+                    # B3: Live paragraph-level numeric & sign Counter check
+                    en_nums = _extract_signed_numbers(ep)
+                    ja_nums = _extract_signed_numbers(jp)
+                    miss_n = en_nums - ja_nums
+                    extra_n = ja_nums - en_nums
+                    if miss_n:
+                        numeric_mismatches.append({
+                            "location": f"{stem}:{p_idx}",
+                            "missing": dict(miss_n),
+                            "extra": dict(extra_n),
+                        })
+                        warnings.append(
+                            f"{stem}:{p_idx}: live numeric mismatch missing={dict(miss_n)} extra={dict(extra_n)}"
+                        )
+                        crit_miss = {k: v for k, v in miss_n.items() if "." in k or k.startswith("-")}
+                        if crit_miss and strict:
+                            errors.append(
+                                f"{stem}:{p_idx}: decimal/signed numeric literal missing in JA: {crit_miss}"
+                            )
+
+                    ep_plain = strip_cell_math_spans(PLACEHOLDER_RE.sub("", ep)).strip()
                     words = ep_plain.split()
                     if len(words) < 30:
                         continue
+                    en_words = len(words)
                     eligible += 1
-                    jp_chars = len(re.sub(r"\s+", "", PLACEHOLDER_RE.sub("", jp)))
-                    if (jp_chars / len(words)) >= 1.5:
+                    jp_no_ph = PLACEHOLDER_RE.sub("", jp)
+                    non_ws_chars = len(re.sub(r"\s+", "", jp_no_ph))
+                    ja_cjk_chars = len(JA_CHAR_RE.findall(strip_cell_math_spans(jp_no_ph)))
+                    p_ratio = non_ws_chars / en_words
+                    ja_cjk_ratio = ja_cjk_chars / en_words
+                    if p_ratio >= 1.5 and ja_cjk_ratio >= 0.20:
                         ok_len += 1
+                    if not is_bibliographic_meta_para(jp, stem):
+                        if p_ratio < 0.45:
+                            errors.append(
+                                f"{stem}:{p_idx}: severe paragraph truncation "
+                                f"({non_ws_chars} chars / {en_words} EN words = {p_ratio:.2f} < 0.45)"
+                            )
+                        elif ja_cjk_chars > 0 and ja_cjk_ratio < 0.20:
+                            errors.append(
+                                f"{stem}:{p_idx}: mostly untranslated English paragraph "
+                                f"({ja_cjk_chars} JA chars / {en_words} EN words = {ja_cjk_ratio:.2f} < 0.20)"
+                            )
+                        elif ja_cjk_chars > 0 and p_ratio < 0.70:
+                            warnings.append(
+                                f"{stem}:{p_idx}: possible paragraph truncation "
+                                f"({non_ws_chars} chars / {en_words} EN words = {p_ratio:.2f} < 0.70)"
+                            )
                 if eligible >= 2 and (ok_len / eligible) < 0.90:
-                    errors.append(f"{stem}: anti-compression FAIL ({ok_len}/{eligible} long paragraphs >= 1.5 JA chars/word)")
-
-            missing_years = set(YEAR_RE.findall(en_txt)) - set(YEAR_RE.findall(ja_txt))
-            if missing_years:
-                msg = f"{stem}: citation years in EN missing in JA: {sorted(missing_years)[:6]}"
-                (errors if strict else warnings).append(msg)
+                    errors.append(f"{stem}: anti-compression FAIL ({ok_len}/{eligible} long paragraphs >= 1.5 chars/word)")
+            else:
+                en_years = Counter(YEAR_RE.findall(strip_cell_math_spans(PLACEHOLDER_RE.sub("", en_txt))))
+                ja_years = Counter(YEAR_RE.findall(strip_cell_math_spans(PLACEHOLDER_RE.sub("", ja_txt))))
+                miss_years = en_years - ja_years
+                extra_years = ja_years - en_years
+                if miss_years:
+                    msg = f"{stem}: citation years in EN missing in JA: {dict(miss_years)}"
+                    (errors if strict else warnings).append(msg)
+                if extra_years:
+                    msg = f"{stem}: unexpected citation years in JA: {dict(extra_years)}"
+                    (errors if strict else warnings).append(msg)
 
             aligned = len(en_paras) == len(ja_paras)
             units = list(zip(en_paras, ja_paras)) if aligned else [(en_txt, ja_txt)]
@@ -454,8 +596,7 @@ def verify_paper(paper_dir: Path, strict: bool = False) -> dict:
         errors.append(f"Tables exist in rebuild/tables but lack ⟦TABLE:k⟧ marker in body: {unplaced_tables}")
     unplaced_figs = sorted(set(doc.figures.keys()) - placed_figs)
     if unplaced_figs:
-        msg = f"Figures exist in figures/ but lack ⟦FIG:k⟧ marker in body: {unplaced_figs}"
-        (errors if strict else warnings).append(msg)
+        errors.append(f"Figures exist in figures/ but lack ⟦FIG:k⟧ marker in body: {unplaced_figs}")
     orphan_captions = [b.text[:60] for b in doc.body_blocks if b.kind == "caption"]
     if orphan_captions:
         msg = f"Standalone captions without adjacent ⟦FIG:k⟧ or ⟦TABLE:k⟧ ({len(orphan_captions)}): {orphan_captions[:3]}"
@@ -482,12 +623,22 @@ def verify_paper(paper_dir: Path, strict: bool = False) -> dict:
                     errors.append(f"{en_tsv.name} row {r_idx}: col count mismatch EN={len(row_e)} vs JA={len(row_j)}")
                     break
                 for c_idx, (ce, cj) in enumerate(zip(row_e, row_j), 1):
-                    # Cell-level numeric check so adjacent currency cells (`$/h | 12.5 | $`) never mask numbers
-                    nums_e = Counter(NUM_RE.findall(strip_digit_commas(strip_cell_math_spans(PLACEHOLDER_RE.sub("", ce)))))
-                    nums_j = Counter(NUM_RE.findall(strip_digit_commas(strip_cell_math_spans(PLACEHOLDER_RE.sub("", cj)))))
+                    # Cell-level numeric & sign check so adjacent currency cells (`$/h | 12.5 | $`) never mask numbers
+                    nums_e = _extract_signed_numbers(ce)
+                    nums_j = _extract_signed_numbers(cj)
                     missing_nums = nums_e - nums_j
+                    extra_nums = nums_j - nums_e
                     if missing_nums:
-                        warnings.append(f"{en_tsv.name} r{r_idx}c{c_idx}: numbers missing in JA: {dict(missing_nums)}")
+                        loc = f"{en_tsv.name} r{r_idx}c{c_idx}"
+                        numeric_mismatches.append({
+                            "location": loc,
+                            "missing": dict(missing_nums),
+                            "extra": dict(extra_nums),
+                        })
+                        warnings.append(f"{loc}: numbers missing in JA: {dict(missing_nums)}")
+                        crit_tbl = {k: v for k, v in missing_nums.items() if "." in k or k.startswith("-")}
+                        if crit_tbl and strict:
+                            errors.append(f"{loc}: decimal/signed numeric literal missing in JA: {crit_tbl}")
                     em_c = Counter(extract_cell_math_spans(ce))
                     jm_c = Counter(extract_cell_math_spans(cj))
                     if em_c != jm_c:
@@ -545,4 +696,5 @@ def verify_paper(paper_dir: Path, strict: bool = False) -> dict:
         "figures": len(doc.figures),
         "errors": errors,
         "warnings": warnings,
+        "numeric_mismatches": numeric_mismatches,
     }

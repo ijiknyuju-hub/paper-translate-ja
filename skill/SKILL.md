@@ -11,7 +11,7 @@ description: 学術論文（PDFまたはTeX）をPLaMo 3 Translate（APIまた�
 - `$P`：論文ごとの作業フォルダ（例：`./work/<id>`）
 - 呼び出しは `uv run --script "$S/paper_ja.py"` を基本とする（PEP 723 メタデータにより Python 3.11・`pymupdf`・`pillow` が自動解決される）。`uv` がない環境のみ、Python 3.11 以上（`$PY`）で `$PY "$S/paper_ja.py"` を実行する。
 
-査読中の未公開原稿など外部へ送信できない論文は、`--backend api` やクラウド監査 CLI を使わず `--backend local` のみで処理する。
+査読中の未公開原稿など外部へ送信できない論文は、完全ローカル処理（`--backend local` のみ）で扱う。`--backend local` を指定していても、`--auto-glossary`（論文抜粋を外部 LLM CLI へ送信）、`auto-fill` / `audit-math`（原典ページ画像を送信）、`audit`（英日本文を送信）、`check-arxiv`（表題等を arXiv API へ照会）は外部送信を行うため、完全ローカル処理にする場合はこれらを付けないこと。
 
 ## 0. 初回診断と環境セットアップ（新しい PC・初回のみ）
 
@@ -68,7 +68,7 @@ uv run --script "$S/paper_ja.py" apply "$P/_scratch/draft" "$P" \
 uv run --script "$S/paper_ja.py" audit-math "$P"
 ```
 
-- PDF 経路：`claude` が 220dpi 原典ページ画像と全数式を照合し、転記誤りを自動修正・LuaLaTeX 構文検査して `meta/math_audit.json` に記録する（`claude` 未契約環境での手動照合手順は [references/audit-and-errata.md](references/audit-and-errata.md) を参照）。
+- PDF 経路：`claude` が 220dpi 原典ページ画像と全数式を照合し、転記誤りを自動修正・LuaLaTeX 構文検査して `meta/math_audit.json` に記録する。1社契約環境では既定で `claude-sonnet-5-6`（2社以上環境や `--model claude-opus-5-6` 明示時は Opus）を使う（`claude` 未契約環境での手動照合手順は [references/audit-and-errata.md](references/audit-and-errata.md) を参照）。
 - TeX 経路：モデルを呼ばず、`equations.json` の式番号と `$P/SOURCE.txt` の原典 PDF を突き合わせる。
 - 終了コードが 0 以外のときは `$P/_scratch/math-audit/report.json` の `unresolved`・`unlocated` を原典で確かめて修正し、再実行する。`source_erratum_suspects` は原論文側の誤植疑いのため勝手に書き換えず記録に残す。
 
@@ -84,7 +84,8 @@ uv run --script "$S/paper_ja.py" translate "$P" --backend api --jobs 4 --auto-gl
 ```
 
 - `--backend`：`api` は PLaMo 公式 API（`--jobs 4` 並列）、`local` は手元の GGUF、`auto` はローカル GGUF が揃えば `local`、なければ `api`。無料試用モデル `plamo-3.0-translate-trial` は `2027-01-31` 終了予定のため、終了後は有料データ非保持プランで環境変数 `PLAMO_API_MODEL=plamo-3.0-translate` を設定するか `--backend local` を使う（モデル名やバックエンドを切り替えても既存の未編集訳はキャッシュが効き再翻訳されない）。
-- `--auto-glossary`：`$P/rebuild/glossary.json` が未作成のとき、要旨と冒頭節から原文実在フィルタつきの用語集を自動生成する。大文字略語（`VOT`, `RP`, `SAV` 等）は図表の英語ラベルと対応付けられるよう本文では略語のまま維持し、`label_ja` / `expansion_en` からノート冒頭および PDF 末尾の「略語・英語表記一覧」を自動生成する。
+- `--auto-glossary`：`$P/rebuild/glossary.json` が未作成のとき、全章の層化抜粋と頻出複合語候補から原文実在フィルタつきの用語集を自動生成する。大文字略語（`VOT`, `RP`, `SAV` 等）は図表の英語ラベルと対応付けられるよう本文では略語のまま維持し、`label_ja` / `expansion_en` からノート冒頭および PDF 末尾の「略語・英語表記一覧」を自動生成する。
+- `build` は `verify` エラーがある場合に停止する（強制出力が必要なときだけ `--allow-verify-errors` を渡す）。
 
 完了条件：`verify "$P" --strict` と LuaLaTeX 組版がともに `ok: true` で、出力先に `paper.ja.pdf` と `paper.ja.md` が生成されていること（この時点の `reader_trust` は `machine_checked` または `ai_checked`）。
 

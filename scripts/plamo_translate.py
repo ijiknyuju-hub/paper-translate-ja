@@ -60,6 +60,10 @@ NORMALIZATION_VERSION = "source-typos-v1"
 
 
 PLACEHOLDER_RE = re.compile(r"⟦(?:EQ|IM|TABLE|FIG):[A-Za-z0-9._-]+⟧")
+JA_CHAR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+EN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+DISPLAY_DOLLAR_RE = re.compile(r"\$\$[\s\S]*?\$\$")
+MIN_EN_WORDS_FOR_JA_CHECK = 8
 NUMBER_RE = re.compile(
     r"(?<![A-Za-z0-9_.])[+\-−]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?(?![A-Za-z0-9_]|\.\d)"
 )
@@ -590,6 +594,58 @@ def _chunk_paragraphs(paragraphs: list[str], target_words: int = 900) -> list[li
     return chunks
 
 
+def _needs_japanese_output(en_para: str, stem: str = "") -> bool:
+    """True when a non-reference paragraph has >= 8 ASCII English words outside placeholders and math."""
+    plain = PLACEHOLDER_RE.sub("", en_para)
+    plain = DISPLAY_DOLLAR_RE.sub("", plain)
+    plain = strip_cell_math_spans(plain)
+    if len(EN_WORD_RE.findall(plain)) < MIN_EN_WORDS_FOR_JA_CHECK:
+        return False
+    from verify_v2 import is_bibliographic_meta_para
+    return not is_bibliographic_meta_para(en_para, stem)
+
+
+def _paragraph_translation_ok(en_para: str, ja_para: str, stem: str = "") -> bool:
+    if Counter(PLACEHOLDER_RE.findall(en_para)) != Counter(PLACEHOLDER_RE.findall(ja_para)):
+        return False
+    if _needs_japanese_output(en_para, stem) and not JA_CHAR_RE.search(ja_para):
+        return False
+    return True
+
+
+def _backup_existing_output(output_path: Path, *, is_manual_edit: bool) -> None:
+    """Back up existing output to `.bak`, and preserve manual edits separately in `.manual.bak`."""
+    shutil.copy2(output_path, Path(str(output_path) + ".bak"))
+    if is_manual_edit:
+        shutil.copy2(output_path, Path(str(output_path) + ".manual.bak"))
+
+
+def _read_meta_json(meta_path: Path) -> dict:
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"Corrupted metadata JSON: {meta_path} ({exc}). "
+            "Fix or delete the metadata file, or pass --retranslate to back up and regenerate."
+        ) from None
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            f"Corrupted metadata JSON (expected object, got {type(data).__name__}): {meta_path}. "
+            "Fix or delete the metadata file, or pass --retranslate to back up and regenerate."
+        )
+    return data
+
+
+def _is_manual_reference_meta(meta: dict) -> bool:
+    if meta.get("reason") == "manual":
+        return True
+    return (
+        meta.get("result") == "manual"
+        and meta.get("backend") != "verbatim"
+        and meta.get("reason") != "verbatim"
+    )
+
+
 def _check_existing_protection(output_path: Path, meta_path: Path, input_hash: str, retranslate: bool,
                                legacy_inputs: tuple | None = None) -> str | None:
     """Protect legacy/manual translations unless `retranslate=True` (fixes C1 & M5).
@@ -609,14 +665,21 @@ def _check_existing_protection(output_path: Path, meta_path: Path, input_hash: s
                 f"Refusing to overwrite existing translation without v2 metadata: {output_path}. "
                 "Pass --retranslate to back up and retranslate."
             )
-        shutil.copy2(output_path, Path(str(output_path) + ".bak"))
+        _backup_existing_output(output_path, is_manual_edit=True)
         return None
 
-    meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
-    if meta.get("result") == "manual":
+    try:
+        meta = _read_meta_json(meta_path)
+    except RuntimeError:
+        if not retranslate:
+            raise
+        _backup_existing_output(output_path, is_manual_edit=True)
+        return None
+
+    if meta.get("result") == "manual" or meta.get("reason") == "manual":
         if not retranslate:
             return "skip_manual"
-        shutil.copy2(output_path, Path(str(output_path) + ".bak"))
+        _backup_existing_output(output_path, is_manual_edit=True)
         return None
 
     if meta.get("version") != 2:
@@ -625,16 +688,18 @@ def _check_existing_protection(output_path: Path, meta_path: Path, input_hash: s
                 f"Refusing to overwrite audited v1 translation: {output_path} (backend={meta.get('backend')}). "
                 "Pass --retranslate to back up and retranslate with PLaMo."
             )
-        shutil.copy2(output_path, Path(str(output_path) + ".bak"))
+        _backup_existing_output(output_path, is_manual_edit=True)
         return None
 
+    current_hash = sha256_text(current_text)
+    is_edited = (not meta.get("output_hash")) or (meta.get("output_hash") != current_hash)
     if not retranslate:
-        if meta.get("output_hash") and meta.get("output_hash") != sha256_text(current_text):
+        if meta.get("output_hash") and meta.get("output_hash") != current_hash:
             return "skip_edited"
         if _cache_hit(meta, input_hash, legacy_inputs):
             return "skip_cached"
 
-    shutil.copy2(output_path, Path(str(output_path) + ".bak"))
+    _backup_existing_output(output_path, is_manual_edit=is_edited)
     return None
 
 
@@ -644,6 +709,7 @@ def _translate_single_paragraph_robust(
     glossary_entries: list[tuple[str, str]],
     context_text: str,
     form: str,
+    stem: str = "",
 ) -> tuple[str, bool]:
     """Translate one paragraph with multi-stage placeholder preservation fallback."""
     expected = Counter(PLACEHOLDER_RE.findall(single_p))
@@ -660,7 +726,7 @@ def _translate_single_paragraph_robust(
         temperature=0.0,
     )
     p_ja_clean = re.sub(r"\n\s*\n+", "\n", p_ja.strip())
-    if Counter(PLACEHOLDER_RE.findall(p_ja_clean)) == expected:
+    if _paragraph_translation_ok(single_p, p_ja_clean, stem):
         return p_ja_clean, True
 
     # Attempt 2: swap placeholders to math-like lowercase identifier tokens (`eqm_01`) that PLaMo treats as math symbols
@@ -695,7 +761,7 @@ def _translate_single_paragraph_robust(
                 restored = m_ja_clean
                 for c, orig in occ_map:
                     restored = restored.replace(c, orig, 1)
-                if Counter(PLACEHOLDER_RE.findall(restored)) == expected:
+                if _paragraph_translation_ok(single_p, restored, stem):
                     return restored
             return None
 
@@ -735,7 +801,7 @@ def _translate_single_paragraph_robust(
                 restored = "".join(ja_sents)
                 for c, orig in occ_map:
                     restored = restored.replace(c, orig, 1)
-                if Counter(PLACEHOLDER_RE.findall(restored)) == expected:
+                if _paragraph_translation_ok(single_p, restored, stem):
                     return restored, True
 
         # Attempt 4 (last resort): parenthesize comma-isolated appositive tokens (`, eqm_05, ` -> ` (eqm_05), `)
@@ -745,6 +811,19 @@ def _translate_single_paragraph_robust(
                 res = _try_masked(paren_masked, temp)
                 if res is not None:
                     return res, True
+    else:
+        # Plain paragraph echoed untranslated English: retry with slightly higher temperature.
+        cand, _ = server.translate_raw(
+            single_p,
+            glossary_lines=base_gloss,
+            context_text=context_text,
+            form=form,
+            temperature=0.2,
+        )
+        cand_clean = re.sub(r"\n\s*\n+", "\n", cand.strip())
+        if _paragraph_translation_ok(single_p, cand_clean, stem):
+            return cand_clean, True
+        p_ja_clean = cand_clean
 
     return p_ja_clean, False
 
@@ -795,7 +874,7 @@ def translate_section_with_guard(
         ja_paras = _split_paragraphs(ja_out)
 
         para_ph_ok = len(ja_paras) == len(para_group) and all(
-            Counter(PLACEHOLDER_RE.findall(ep)) == Counter(PLACEHOLDER_RE.findall(jp))
+            _paragraph_translation_ok(ep, jp, source_path.stem)
             for ep, jp in zip(para_group, ja_paras)
         )
         if not para_ph_ok:
@@ -810,13 +889,22 @@ def translate_section_with_guard(
                     glossary_entries=glossary_entries,
                     context_text=context_text,
                     form=form,
+                    stem=source_path.stem,
                 )
                 if not ok_p:
                     rejected = Path(str(output_path) + ".rejected")
+                    rejected.parent.mkdir(parents=True, exist_ok=True)
                     rejected.write_text(p_ja_clean + "\n", encoding="utf-8", newline="\n")
+                    en_ph = Counter(PLACEHOLDER_RE.findall(single_p))
+                    ja_ph = Counter(PLACEHOLDER_RE.findall(p_ja_clean))
+                    if en_ph != ja_ph:
+                        raise RuntimeError(
+                            f"{source_path.stem} subchunk {idx}: placeholder mismatch "
+                            f"(EN={en_ph} vs JA={ja_ph})"
+                        )
                     raise RuntimeError(
-                        f"{source_path.stem} subchunk {idx}: placeholder mismatch "
-                        f"(EN={Counter(PLACEHOLDER_RE.findall(single_p))} vs JA={Counter(PLACEHOLDER_RE.findall(p_ja_clean))})"
+                        f"{source_path.stem} subchunk {idx}: untranslated English echo "
+                        "(0 Japanese characters in output)"
                     )
                 repaired_paras.append(p_ja_clean)
             ja_chunks.append("\n\n".join(repaired_paras))
@@ -858,6 +946,7 @@ def translate_section_with_guard(
         "usage": _summarize_calls(server.calls),
     }
     atomic_write_json(meta_path, meta)
+    Path(str(output_path) + ".rejected").unlink(missing_ok=True)
 
     return {
         "stem": source_path.stem,
@@ -1042,6 +1131,7 @@ def translate_tsv_table(
         "usage": _summarize_calls(server.calls),
     }
     atomic_write_json(meta_path, meta)
+    Path(str(ja_tsv_path) + ".rejected").unlink(missing_ok=True)
 
     return {"table": en_tsv_path.name, "status": "translated", "translated_cells": translated_cells}
 
@@ -1128,20 +1218,37 @@ def translate_paper(
     # Pre-check C1 protection BEFORE starting the 5GB llama-server so failures fail fast in <0.1s!
     if not retranslate:
         for src in sources:
-            if is_reference_stem(src.stem, verbatim):
-                continue
             out = dest_dir / f"{src.stem}.ja.txt"
             meta_p = Path(str(out) + ".meta.json")
+            if is_reference_stem(src.stem, verbatim):
+                if out.is_file() and out.read_text(encoding="utf-8-sig").strip() and meta_p.is_file():
+                    _read_meta_json(meta_p)
+                continue
             if out.is_file() and out.read_text(encoding="utf-8-sig").strip():
                 if not meta_p.is_file():
                     raise RuntimeError(
                         f"Refusing to overwrite existing translation without v2 metadata: {out}. "
                         "Pass --retranslate to back up and retranslate."
                     )
-                m = json.loads(meta_p.read_text(encoding="utf-8-sig"))
-                if m.get("result") != "manual" and m.get("version") != 2:
+                m = _read_meta_json(meta_p)
+                if m.get("result") != "manual" and m.get("reason") != "manual" and m.get("version") != 2:
                     raise RuntimeError(
                         f"Refusing to overwrite audited v1 translation: {out} (backend={m.get('backend')}). "
+                        "Pass --retranslate to back up and retranslate with PLaMo."
+                    )
+        for en_tsv in list_table_tsvs(root / "rebuild/tables"):
+            ja_tsv = root / "rebuild/tables-ja" / en_tsv.name
+            meta_p = Path(str(ja_tsv) + ".meta.json")
+            if ja_tsv.is_file() and ja_tsv.read_text(encoding="utf-8-sig").strip():
+                if not meta_p.is_file():
+                    raise RuntimeError(
+                        f"Refusing to overwrite existing translation without v2 metadata: {ja_tsv}. "
+                        "Pass --retranslate to back up and retranslate."
+                    )
+                m = _read_meta_json(meta_p)
+                if m.get("result") != "manual" and m.get("reason") != "manual" and m.get("version") != 2:
+                    raise RuntimeError(
+                        f"Refusing to overwrite audited v1 translation: {ja_tsv} (backend={m.get('backend')}). "
                         "Pass --retranslate to back up and retranslate with PLaMo."
                     )
 
@@ -1155,24 +1262,41 @@ def translate_paper(
             out = dest_dir / f"{src.stem}.ja.txt"
             if is_reference_stem(src.stem, verbatim):
                 raw = src.read_text(encoding="utf-8-sig")
-                out.write_text(raw, encoding="utf-8", newline="\n")
                 meta_p = Path(str(out) + ".meta.json")
-                meta_p.write_text(
-                    json.dumps(
-                        {
-                            "version": 2,
-                            "result": "manual",
-                            "reason": "verbatim",
-                            "backend": "verbatim",
-                            "source_hash": sha256_text(raw),
-                            "output_hash": sha256_text(raw),
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    )
-                    + "\n",
-                    encoding="utf-8",
-                newline="\n")
+                if out.is_file() and out.read_text(encoding="utf-8-sig").strip():
+                    current = out.read_text(encoding="utf-8-sig")
+                    is_manual_ref = False
+                    if not meta_p.is_file():
+                        is_manual_ref = sha256_text(current) != sha256_text(raw)
+                    else:
+                        try:
+                            ref_meta = _read_meta_json(meta_p)
+                        except RuntimeError:
+                            if not retranslate:
+                                raise
+                            is_manual_ref = True
+                        else:
+                            is_manual_ref = (
+                                _is_manual_reference_meta(ref_meta)
+                                or ref_meta.get("output_hash") != sha256_text(current)
+                            )
+                    if is_manual_ref and not retranslate:
+                        section_tasks.append(functools.partial(dict, stem=src.stem, status="skipped_manual"))
+                        continue
+                    if retranslate:
+                        _backup_existing_output(out, is_manual_edit=is_manual_ref)
+                atomic_write_text(out, raw)
+                atomic_write_json(
+                    meta_p,
+                    {
+                        "version": 2,
+                        "result": "manual",
+                        "reason": "verbatim",
+                        "backend": "verbatim",
+                        "source_hash": sha256_text(raw),
+                        "output_hash": sha256_text(raw),
+                    },
+                )
                 section_tasks.append(functools.partial(dict, stem=src.stem, status="verbatim"))
                 continue
 

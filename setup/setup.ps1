@@ -2,7 +2,7 @@
 .SYNOPSIS
   Windows automated setup for paper-translate-ja:
   1. Installs uv + isolated Python 3.11 environment (pymupdf, pillow)
-  2. Installs lightweight TinyTeX + Japanese academic typesetting packages (uses C:\ProgramData\TinyTeX when APPDATA contains spaces)
+  2. Installs lightweight TinyTeX + Japanese academic typesetting packages (uses C:\ProgramData\TinyTeX when APPDATA contains spaces or non-ASCII characters)
   3. Installs the AI agent skill (paper-ja)
   4. Runs `doctor --compile-check` to verify end-to-end Japanese + math PDF compilation
 #>
@@ -70,21 +70,29 @@ function Test-DirWritable([string]$DirPath) {
 }
 
 $programDataDir = if ($env:ProgramData) { $env:ProgramData } else { "C:\ProgramData" }
-$tinyTexDir = if ($env:APPDATA -match "\s") {
-    Join-Path $programDataDir "TinyTeX"
-} else {
-    Join-Path $env:APPDATA "TinyTeX"
-}
-if (($tinyTexDir -eq (Join-Path $programDataDir "TinyTeX")) -and (-not (Test-DirWritable $tinyTexDir))) {
-    $localAppCandidate = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "TinyTeX" } else { "" }
-    if ($localAppCandidate -and ($localAppCandidate -notmatch "\s") -and (Test-DirWritable $localAppCandidate)) {
-        Write-Warning "Cannot write to $tinyTexDir; falling back to $localAppCandidate."
-        $tinyTexDir = $localAppCandidate
-    } else {
-        Write-Warning "Cannot write to $tinyTexDir; falling back to C:\TinyTeX."
-        $tinyTexDir = "C:\TinyTeX"
+if (-not $env:APPDATA -or ($env:APPDATA -notmatch '^[!-~]+$')) {
+    $tinyTexParent = $null
+    $fallbackParents = @($programDataDir)
+    if ($env:LOCALAPPDATA -and ($env:LOCALAPPDATA -match '^[!-~]+$')) {
+        $fallbackParents += $env:LOCALAPPDATA
     }
+    $fallbackParents += "C:\"
+    foreach ($candParent in $fallbackParents) {
+        if (($candParent -match '^[!-~]+$') -and (Test-DirWritable (Join-Path $candParent "TinyTeX"))) {
+            $tinyTexParent = $candParent
+            break
+        }
+    }
+    if (-not $tinyTexParent) {
+        $tinyTexParent = "C:\"
+    }
+    if ($tinyTexParent -ne $programDataDir) {
+        Write-Warning "Cannot write to $(Join-Path $programDataDir 'TinyTeX'); falling back to $(Join-Path $tinyTexParent 'TinyTeX')."
+    }
+} else {
+    $tinyTexParent = $env:APPDATA
 }
+$tinyTexDir = Join-Path $tinyTexParent "TinyTeX"
 
 function Find-LuaLaTeX {
     $cands = @(
@@ -107,21 +115,33 @@ function Find-LuaLaTeX {
 
 $lualatexBin = Find-LuaLaTeX
 if (-not $lualatexBin) {
-    Write-Host "Installing TinyTeX into $tinyTexDir (~90MB)..."
-    $zipPath = Join-Path $env:TEMP "TinyTeX-1.zip"
-    $extractTmp = Join-Path $env:TEMP "TinyTeX-extract"
-    if (Test-Path $extractTmp) { Remove-Item -Recurse -Force $extractTmp }
-    Invoke-WebRequest -Uri "https://github.com/rstudio/tinytex-releases/releases/download/daily/TinyTeX-1.zip" -OutFile $zipPath -UseBasicParsing
-    Expand-Archive -Path $zipPath -DestinationPath $extractTmp -Force
-    Remove-Item -Force $zipPath
-
-    $innerDir = Join-Path $extractTmp "TinyTeX"
-    if (-not (Test-Path $innerDir)) {
-        $innerDir = (Get-ChildItem -Directory $extractTmp | Select-Object -First 1).FullName
+    Write-Host "Installing TinyTeX into $tinyTexDir via official installer..."
+    $installerPs1 = Join-Path $env:TEMP "install-tinytex-paper-ja.ps1"
+    $prevTinyTexDir = $env:TINYTEX_DIR
+    $prevTinyTexInstaller = $env:TINYTEX_INSTALLER
+    try {
+        Invoke-WebRequest -Uri "https://tinytex.yihui.org/install-bin-windows.ps1" -OutFile $installerPs1 -UseBasicParsing
+        $env:TINYTEX_DIR = $tinyTexParent
+        $env:TINYTEX_INSTALLER = "TinyTeX-1"
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $installerPs1
+        if ($LASTEXITCODE -ne 0) {
+            throw "TinyTeX official installer failed (exit code $LASTEXITCODE)."
+        }
+    } finally {
+        if ($null -ne $prevTinyTexDir) {
+            $env:TINYTEX_DIR = $prevTinyTexDir
+        } else {
+            Remove-Item Env:TINYTEX_DIR -ErrorAction SilentlyContinue
+        }
+        if ($null -ne $prevTinyTexInstaller) {
+            $env:TINYTEX_INSTALLER = $prevTinyTexInstaller
+        } else {
+            Remove-Item Env:TINYTEX_INSTALLER -ErrorAction SilentlyContinue
+        }
+        if (Test-Path $installerPs1) {
+            Remove-Item -Force $installerPs1 -ErrorAction SilentlyContinue
+        }
     }
-    if (Test-Path $tinyTexDir) { Remove-Item -Recurse -Force $tinyTexDir }
-    Move-Item -Path $innerDir -Destination $tinyTexDir
-    if (Test-Path $extractTmp) { Remove-Item -Recurse -Force $extractTmp }
     $lualatexBin = Find-LuaLaTeX
 }
 

@@ -39,8 +39,21 @@ from paper_ir import (find_source_pdf, has_unconverted_tokens, is_reference_stem
                       math_audit_hashes)
 
 DEFAULT_MODEL = "claude-opus-5-6"
+SINGLE_VENDOR_MODEL = "claude-sonnet-5-6"
 AUTO_FILL_DEFAULT_MODEL = "claude-sonnet-5-6"
 MIN_CANARY_RECALL = 0.85
+
+
+def resolve_audit_math_model(model: str | None = None) -> str:
+    """Choose claude-sonnet-5-6 when <=1 LLM vendor is available, else claude-opus-5-6."""
+    if isinstance(model, str):
+        cleaned = model.strip()
+        if cleaned and cleaned.lower() != "auto":
+            return cleaned
+    llm_check = platform_config.detect_available_llms()
+    if len(llm_check.get("vendors", [])) <= 1:
+        return SINGLE_VENDOR_MODEL
+    return DEFAULT_MODEL
 MAX_DROP_CHECKS = 15
 BATCH_ITEMS = 30
 IM_TOKEN = re.compile(r"⟦IM:([A-Za-z0-9._-]+)⟧")
@@ -638,12 +651,13 @@ def _cache_key(pdf_sha256: str, model: str, it: dict) -> str:
     return sha256_text(f"{_PROMPT_DIGEST}\0{pdf_sha256}\0{model}\0{it['kind']}\0{it['page']}\0{it['latex']}\0{it['context']}")
 
 
-def audit_math(paper_dir: Path, model: str = DEFAULT_MODEL, vision=None, dry_run: bool = False,
+def audit_math(paper_dir: Path, model: str | None = None, vision=None, dry_run: bool = False,
                workers: int = 3, compiler=None, use_cache: bool = True) -> dict:
     t0 = time.time()
     paper_dir = Path(paper_dir).resolve()
     if is_tex_source(paper_dir):
         return verify_tex_tags(paper_dir, dry_run)
+    model = resolve_audit_math_model(model)
     pdf = find_source_pdf(paper_dir)
     if pdf is None:
         raise RuntimeError("SOURCE.txt does not point to a readable local PDF")
@@ -1042,7 +1056,11 @@ def auto_fill_draft(draft_dir: Path, *, model: str = AUTO_FILL_DEFAULT_MODEL, wo
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paper_dir", type=Path)
-    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument(
+        "--model",
+        default=None,
+        help="Vision model (default: auto — claude-sonnet-5-6 with <=1 LLM vendor, claude-opus-5-6 with >=2)",
+    )
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--dry-run", action="store_true", help="census and page mapping only; no model calls")
     ap.add_argument("--verify-tex-tags", action="store_true", help="zero-token check for TeX-derived papers")

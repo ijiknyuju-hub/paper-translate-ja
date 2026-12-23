@@ -17,6 +17,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import urllib.parse
 
 from arxiv_tex_ingest import collect_macros, expand_macros, strip_comments
 from common import atomic_write_text, cell_math_matches, sha256_text, sub_cell_math_spans
@@ -336,6 +337,7 @@ def render_obsidian_markdown(
     has_pdf_ja: bool = True,
     punctuation: str = "academic",
     md_flavor: str = "obsidian",
+    has_source_pdf: bool = False,
 ) -> str:
     if md_flavor not in ("obsidian", "gfm"):
         raise ValueError(f"Unsupported md_flavor: {md_flavor!r}")
@@ -375,9 +377,8 @@ def render_obsidian_markdown(
         nav_items.append("[日本語組版 PDF](./paper.ja.pdf)")
         nav_items.append("[LaTeX ソース](./paper.ja.tex)")
     nav_items.append("[研究メモ](./notes.md)")
-    if doc.source_pdf and not is_gfm:
-        uri = doc.source_pdf.resolve().as_uri()
-        nav_items.append(f"[原典 PDF]({uri})")
+    if has_source_pdf:
+        nav_items.append("[原典PDF](./source.pdf)")
     if doc.doi:
         nav_items.append(f"[DOI](https://doi.org/{doc.doi})")
     if doc.arxiv_id:
@@ -669,7 +670,14 @@ def write_obsidian_bundle(
                     )
 
     has_pdf = (pdf_path is not None and pdf_path.is_file()) or (pdf_path is None and dst_pdf.is_file())
-    md_content = render_obsidian_markdown(doc, has_pdf_ja=has_pdf, punctuation=punctuation, md_flavor=md_flavor)
+    has_source_pdf = (out_dir / "source.pdf").is_file()
+    md_content = render_obsidian_markdown(
+        doc,
+        has_pdf_ja=has_pdf,
+        punctuation=punctuation,
+        md_flavor=md_flavor,
+        has_source_pdf=has_source_pdf,
+    )
 
     fig_out = out_dir / "figures"
     if doc.figures or any(t.image for t in doc.tables.values()):
@@ -789,10 +797,11 @@ views:
     for pid, year, authors, title, trust, has_pdf in sorted(rows, key=lambda r: (r[1] or "0000", r[0]), reverse=True):
         t_clean = title.replace("|", "｜")
         a_clean = authors.replace("|", "｜")
-        pdf_link = f"[PDF](./{pid}/paper.ja.pdf)" if has_pdf else "-"
-        memo_link = f"[メモ](./{pid}/notes.md)"
+        pid_enc = urllib.parse.quote(pid, safe="-._~")
+        pdf_link = f"[PDF](./{pid_enc}/paper.ja.pdf)" if has_pdf else "-"
+        memo_link = f"[メモ](./{pid_enc}/notes.md)"
         idx_lines.append(
-            f"| `{pid}` | {year} | {a_clean} | [{t_clean}](./{pid}/paper.ja.md) | {pdf_link} | {memo_link} | `{trust}` |"
+            f"| `{pid}` | {year} | {a_clean} | [{t_clean}](./{pid_enc}/paper.ja.md) | {pdf_link} | {memo_link} | `{trust}` |"
         )
     index_path = vault_papers_dir / "INDEX.md"
     atomic_write_text(index_path, "\n".join(idx_lines) + "\n")

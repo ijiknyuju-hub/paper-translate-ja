@@ -22,7 +22,7 @@
    - macOS / Linux：`bash setup/setup.sh`（Codex / Antigravity も使う場合は `--both`）
 3. このスクリプトは次を自動導入する。
    - `uv` と Python 3.11 仮想環境（`pymupdf`、`pillow`）
-   - TinyTeX と日本語学術組版パッケージ一式（Windows でユーザー名に空白がある場合は自動で `C:\ProgramData\TinyTeX` に配置）
+   - TinyTeX と日本語学術組版パッケージ一式（Windows でユーザー名に空白や日本語などの非 ASCII 文字がある場合は自動で `C:\ProgramData\TinyTeX` 等に配置）
    - `setup/install_skill.py` による `paper-ja` スキルと `scripts/` の配置
 
 ### Step 2. 環境診断
@@ -66,3 +66,8 @@ uv run --script "$S/paper_ja.py" doctor --compile-check
 ```
 
 終了コード 0 を確認したら、開いている Claude Code やターミナルがある場合は PATH 反映のため一度再起動するよう案内し、論文翻訳の頼み方（原典 PDF または `.tex` のパスを渡して「`paper-ja` で全訳して」と伝えるだけ）を伝えて完了とする。
+
+## 更新とアンインストール
+
+- **更新**：リポジトリを更新（`git pull` または ZIP 再展開）したあと、リポジトリ直下で `uv run python setup/install_skill.py --clean`（両方使う場合は `--target both --clean`）を実行してインストール先スキルを同期する。
+- **アンインストール**：インストール先スキルフォルダ（`~/.claude/skills/paper-ja`、`~/.agents/skills/paper-ja`）、TinyTeX フォルダ（Windows: `%APPDATA%\TinyTeX` / `C:\ProgramData\TinyTeX` / `%LOCALAPPDATA%\TinyTeX` / `C:\TinyTeX`、macOS: `~/Library/TinyTeX`、Linux: `~/.TinyTeX`）、`uv` キャッシュ（`uv cache clean` または `%LOCALAPPDATA%\uv\cache` / `~/.cache/uv`）およびリポジトリ本体を削除する。

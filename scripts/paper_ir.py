@@ -19,7 +19,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from common import find_source_pdf, sha256_file, sub_cell_math_spans
+from common import find_source_pdf, sha256_file, strip_cell_math_spans, sub_cell_math_spans
 
 
 EQ_RE = re.compile(r"⟦EQ:([A-Za-z0-9._-]+)⟧")
@@ -686,6 +686,7 @@ def auditable_hashes(input_hashes: dict[str, str]) -> dict[str, str]:
         for k, v in input_hashes.items()
         if k.startswith(("sections/", "ja/parts/", "rebuild/tables/table", "rebuild/tables-ja/table", "figures/"))
         or k in ("rebuild/equations.json", "rebuild/inline-math.json", "rebuild/macros.tex",
+                 "rebuild/glossary.json", "rebuild/symbols.json", "rebuild/tables/manifest.json",
                  "meta/page_map.json", "meta/structure.json")
     }
 
@@ -723,7 +724,7 @@ def is_tex_source(root: Path) -> bool:
 
 
 UNCONVERTED_RE = re.compile(
-    r"\\(?:begin|end)(?=\{?[A-Z])|\\(?:makecell|includegraphics)(?![A-Za-z])|\\penalty\s*-?\d|\(\?\)"
+    r"\\(?:begin|end)(?:\{[A-Za-z]+\*?\}|[A-Za-z]{3,})|\\(?:makecell|includegraphics)(?![A-Za-z])|\\penalty\s*-?\d|\(\?\)"
     r"|\\(?:eqref|ref|Cref|cref|autoref)\*?\{[^{}]*\}"
 )
 
@@ -731,7 +732,10 @@ UNCONVERTED_RE = re.compile(
 def has_unconverted_tokens(root: Path) -> bool:
     files = [*(root / "ja/parts").glob("*.ja.txt"), *(root / "rebuild/tables-ja").glob("*.tsv"),
              *(root / "sections").glob("*.txt")]
-    return any(UNCONVERTED_RE.search(f.read_text(encoding="utf-8-sig", errors="replace")) for f in files)
+    return any(
+        UNCONVERTED_RE.search(strip_cell_math_spans(f.read_text(encoding="utf-8-sig", errors="replace")))
+        for f in files
+    )
 
 
 def load_paper_document(paper_root: Path) -> PaperDocument:
@@ -1065,6 +1069,7 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
         merged_body.append(cur)
         i += 1
 
+    track("rebuild/symbols.json")
     symbols = _load_symbols(root, track("rebuild/glossary.json"))
 
     def inline_text(text: str) -> str:  # symbol meanings may carry ⟦IM:k⟧ placeholders

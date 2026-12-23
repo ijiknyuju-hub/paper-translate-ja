@@ -19,10 +19,12 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from datetime import datetime
 from difflib import SequenceMatcher
 import json
 from pathlib import Path
 import re
+import shutil
 import statistics
 import sys
 import tempfile
@@ -1675,6 +1677,37 @@ def apply_v2_draft(
     if conflicts and not force:
         raise RuntimeError(f"Target files exist (pass --force to overwrite): {conflicts}")
 
+    backed_up_to: Path | None = None
+    if force:
+        to_backup: list[Path] = []
+        sec_existing = paper_dir / "sections"
+        if sec_existing.is_dir():
+            to_backup.extend(sorted(p for p in sec_existing.rglob("*") if p.is_file()))
+        for rel in (
+            "full.txt",
+            "rebuild/equations.json",
+            "rebuild/inline-math.json",
+            "meta/structure.json",
+            "meta/page_map.json",
+        ):
+            cand = paper_dir / rel
+            if cand.is_file():
+                to_backup.append(cand)
+        if to_backup:
+            base_backup = paper_dir / "_scratch" / "backup-before-apply"
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup_dir = base_backup / stamp
+            suffix = 1
+            while backup_dir.exists():
+                suffix += 1
+                backup_dir = base_backup / f"{stamp}-{suffix}"
+            for src_file in to_backup:
+                rel_path = src_file.relative_to(paper_dir)
+                dst_file = backup_dir / rel_path
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dst_file)
+            backed_up_to = backup_dir
+
     # A3: Unified 1-indexed `paragraphs["stem:1"]` structure map matching TeX ingest & paper_ir.py
     para_struct_flat: dict[str, dict] = {}
     front_stems: list[str] = []
@@ -1748,7 +1781,7 @@ def apply_v2_draft(
         if source.lower().endswith(".pdf") and Path(source).is_file():
             (paper_dir / "SOURCE.txt").write_text(source + "\n", encoding="utf-8", newline="\n")
 
-    return {
+    result = {
         "paragraphs": len(all_nonempty_paras),
         "sections": len(boundaries),
         "equations": len(eq_dict),
@@ -1756,6 +1789,9 @@ def apply_v2_draft(
         "verbatim_parts": verbatim_stems,
         "greek_crosscheck_warnings": greek_warnings,
     }
+    if backed_up_to is not None:
+        result["backed_up_to"] = str(backed_up_to)
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:

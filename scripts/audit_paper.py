@@ -22,15 +22,22 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from auto_glossary import load_glossary_data, term_matches  # noqa: E402
-from common import (atomic_write_text, configure_utf8_stdio, extract_cell_math_spans, sha256_file,  # noqa: E402
+from common import (atomic_write_text, configure_utf8_stdio, extract_cell_math_spans, sha256_text,  # noqa: E402
                     strip_cell_math_spans)
 from llm_client import VENDORS, call_llm, vendor_of  # noqa: E402
 from platform_config import detect_available_llms, load_user_settings, pick_default_llm  # noqa: E402
 from paper_ir import auditable_hashes, is_reference_stem, list_table_tsvs, load_paper_document  # noqa: E402
 
 PH_RE = re.compile(r"⟦(?:EQ|IM|TABLE|FIG):[^⟧]+⟧")
+MATH_PH_RE = re.compile(r"⟦(?:EQ|IM):[^⟧]+⟧")
+ASSET_PH_RE = re.compile(r"⟦(?:TABLE|FIG):[^⟧]+⟧")
 ANY_PH_RE = re.compile(r"⟦[^⟦⟧]*⟧")
 WORD_RE = re.compile(r"[A-Za-z]+(?:['’\-][A-Za-z]+)*")
+HEADING_EN_RE = re.compile(r"^(?:\d+(?:\.\d+)*|[A-Z])\.?\s+[A-Za-z]")
+SPANNING_EQ_RISK_Q = (
+    "Sentence spans an intervening display equation (see context_before/context_after); "
+    "verify continuity of subject, subordinate clauses, and condition scope across the equation."
+)
 BLOCKING = ("critical", "major")
 MAX_LEGEND = 120
 CANARY_OFFSET = 500
@@ -51,7 +58,7 @@ RISK_RULES = [
 PRIMARY_PROMPT = """You audit an English->Japanese translation of an academic paper. Do not use any tools.
 For every item, compare `en` with `ja` and report meaning errors: reversed condition/negation/inequality/direction,
 wrong pairing, omitted or added content, time-instant vs duration confusion, wrong technical term.
-Use `math_legend` to read placeholder symbols and `risk_questions` as extra checks. Style preferences are not errors.
+Use `math_legend`, `context_before`/`context_after`, and `risk_questions` as extra checks. Style preferences are not errors.
 Severity: critical = conclusion reversed or content lost; major = a reader would misunderstand; minor = small inaccuracy.
 NEVER rewrite a whole paragraph. Give minimal patches: `old` is an exact substring of `ja` occurring exactly once,
 `new` replaces it. Keep every ⟦...⟧ placeholder and $...$ math token unchanged.
@@ -123,6 +130,44 @@ def read_tsv(path: Path) -> list[list[str]]:
         return list(csv.reader(f, delimiter="\t"))
 
 
+def expand_placeholders(text: str, math_map: dict[str, str], max_chars: int = 240, *, from_end: bool = False) -> str:
+    """Expand `⟦EQ:...⟧` / `⟦IM:...⟧` using `math_map` and clamp to a compact snippet."""
+    def _repl(m: re.Match) -> str:
+        tok = m.group(0)
+        tex = math_map.get(tok)
+        if not tex:
+            return tok
+        compact = re.sub(r"\s+", " ", tex).strip()
+        return f"${compact}$"
+
+    expanded = re.sub(r"\s+", " ", MATH_PH_RE.sub(_repl, text)).strip()
+    if len(expanded) <= max_chars:
+        return expanded
+    if from_end:
+        return "…" + expanded[-(max_chars - 1):].lstrip()
+    return expanded[: max_chars - 1].rstrip() + "…"
+
+
+def _is_math_only_para(text: str) -> bool:
+    """True for standalone display-equation or math-only paragraphs (`⟦EQ:...⟧`, `⟦IM:...⟧`)."""
+    if ASSET_PH_RE.search(text) or not MATH_PH_RE.search(text):
+        return False
+    return english_word_count(text) == 0
+
+
+def _spans_display_math(prev_en: str, next_en: str) -> bool:
+    """True when a sentence continues across an intervening display-math paragraph."""
+    prev_s = prev_en.rstrip()
+    next_s = next_en.lstrip()
+    if not prev_s or not next_s:
+        return False
+    if re.match(r"^[a-z,;:]", next_s):
+        return True
+    if not re.search(r"[.!?][\"'”’)\]]*$", prev_s):
+        return True
+    return False
+
+
 def _make_item(item_id, en, ja, math_map, **extra) -> dict:
     legend = {t: math_map[t] for t in dict.fromkeys(PH_RE.findall(en + ja)) if t in math_map}
     item = {"id": item_id, "en": en, "ja": ja, "math_legend": legend,
@@ -136,6 +181,48 @@ def collect_audit_items(paper_dir: Path) -> dict:
     paper_dir = Path(paper_dir)
     math_map = load_math_map(paper_dir)
     items, skipped, errors = [], [], []
+
+    struct_paras: dict[str, dict] = {}
+    struct_path = paper_dir / "meta/structure.json"
+    if struct_path.is_file():
+        try:
+            sraw = json.loads(struct_path.read_text(encoding="utf-8-sig"))
+            if isinstance(sraw, dict):
+                raw_p = sraw.get("paragraphs", sraw)
+                if isinstance(raw_p, dict):
+                    struct_paras = raw_p
+        except (OSError, ValueError):
+            pass
+
+    pm_path = paper_dir / "meta/page_map.json"
+    if pm_path.is_file():
+        try:
+            pm = json.loads(pm_path.read_text(encoding="utf-8-sig"))
+            hub = pm.get("hub") if isinstance(pm, dict) else None
+            if isinstance(hub, dict):
+                title_en = str(hub.get("title_en") or "").strip()
+                title_field = (
+                    "title"
+                    if isinstance(hub.get("title"), str) and hub["title"].strip()
+                    else ("title_ja" if isinstance(hub.get("title_ja"), str) and hub["title_ja"].strip() else "")
+                )
+                title_ja = str(hub.get(title_field) or "").strip() if title_field else ""
+                if title_en and title_ja:
+                    items.append(
+                        _make_item(
+                            "meta:title",
+                            title_en,
+                            title_ja,
+                            math_map,
+                            kind="meta",
+                            stem="page_map",
+                            index=0,
+                            meta_field=title_field,
+                        )
+                    )
+        except (OSError, ValueError):
+            pass
+
     for en_path in sorted((paper_dir / "sections").glob("*.txt")):
         stem = en_path.stem
         if is_reference_stem(stem, set()):
@@ -149,14 +236,52 @@ def collect_audit_items(paper_dir: Path) -> dict:
         if len(en_p) != len(ja_p):
             errors.append({"id": stem, "error": f"paragraph count EN={len(en_p)} JA={len(ja_p)}"})
             continue
+        stem_items: dict[int, dict] = {}
         for idx, (en, ja) in enumerate(zip(en_p, ja_p), 1):
             item_id = f"{stem}:{idx}"
             if placeholders(en) != placeholders(ja):
                 errors.append({"id": item_id, "error": "placeholder mismatch"})
-            if english_word_count(en) < 3:
+            hint = struct_paras.get(item_id)
+            is_heading = (isinstance(hint, dict) and hint.get("kind") == "heading") or bool(
+                HEADING_EN_RE.match(en.strip())
+            )
+            min_words = 1 if is_heading else 3
+            if english_word_count(en) < min_words:
                 skipped.append(item_id)
                 continue
-            items.append(_make_item(item_id, en, ja, math_map, kind="para", stem=stem, index=idx))
+            item = _make_item(item_id, en, ja, math_map, kind="para", stem=stem, index=idx)
+            items.append(item)
+            stem_items[idx] = item
+
+        # Attach compact expanded context and continuity risk_questions for display-math-spanning sentences.
+        n_p = len(en_p)
+        i = 0
+        while i < n_p:
+            if not _is_math_only_para(en_p[i]):
+                i += 1
+                continue
+            j = i
+            while j < n_p and _is_math_only_para(en_p[j]):
+                j += 1
+            prev_idx = i  # 1-based index of paragraph before math run (0-based i-1)
+            next_idx = j + 1  # 1-based index of paragraph after math run (0-based j)
+            if prev_idx >= 1 and next_idx <= n_p and _spans_display_math(en_p[i - 1], en_p[j]):
+                math_chunk = " ".join(en_p[i:j])
+                prev_item = stem_items.get(prev_idx)
+                next_item = stem_items.get(next_idx)
+                if prev_item is not None:
+                    prev_item["context_after"] = expand_placeholders(
+                        f"{math_chunk} {en_p[j]}", math_map, max_chars=240, from_end=False
+                    )
+                    if SPANNING_EQ_RISK_Q not in prev_item["risk_questions"]:
+                        prev_item["risk_questions"].append(SPANNING_EQ_RISK_Q)
+                if next_item is not None:
+                    next_item["context_before"] = expand_placeholders(
+                        f"{en_p[i - 1]} {math_chunk}", math_map, max_chars=240, from_end=True
+                    )
+                    if SPANNING_EQ_RISK_Q not in next_item["risk_questions"]:
+                        next_item["risk_questions"].append(SPANNING_EQ_RISK_Q)
+            i = j
     for en_path in list_table_tsvs(paper_dir / "rebuild/tables"):
         name = en_path.stem
         ja_path = paper_dir / "rebuild/tables-ja" / en_path.name
@@ -324,8 +449,8 @@ def make_shards(items: list[dict], shards: int) -> list[list[dict]]:
 
 
 def _payload(items: list[dict], glossary: list[tuple[str, str]]) -> str:
-    keys = ("id", "en", "ja", "math_legend", "risk_questions", "context_en", "context_ja",
-            "verifier_issue")
+    keys = ("id", "en", "ja", "math_legend", "risk_questions", "context_before", "context_after",
+            "context_en", "context_ja", "verifier_issue")
     head = ""
     if glossary:
         head = "Glossary (en => ja):\n" + "\n".join(f"{e} => {j}" for e, j in glossary) + "\n\n"
@@ -402,8 +527,14 @@ def _check_patch(text_units: list[str], patch: dict) -> tuple[int | None, str]:
 def _update_meta(path: Path, source: Path) -> None:
     meta_path = Path(str(path) + ".meta.json")
     meta = json.loads(meta_path.read_text(encoding="utf-8-sig")) if meta_path.is_file() else {
-        "version": 2, "backend": "manual", "model": "manual", "source_hash": sha256_file(source)}
-    meta.update(result="manual", reason="audit_paper auto-patch", date=str(date.today()), output_hash=sha256_file(path))
+        "version": 2, "backend": "manual", "model": "manual",
+        "source_hash": sha256_text(source.read_text(encoding="utf-8-sig"))}
+    meta.update(
+        result="manual",
+        reason="audit_paper auto-patch",
+        date=str(date.today()),
+        output_hash=sha256_text(path.read_text(encoding="utf-8-sig")),
+    )
     atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
 
 
@@ -421,6 +552,37 @@ def apply_patches(paper_dir: Path, items: list[dict], results: dict[str, dict], 
         if r["status"] == "mismatch" and r["severity"] in severities and r["patches"]:
             by_file.setdefault((it["kind"], it["stem"]), []).append((it, r))
     for (kind, stem), group in by_file.items():
+        if kind == "meta":
+            path = paper_dir / "meta/page_map.json"
+            pm_data = json.loads(path.read_text(encoding="utf-8-sig"))
+            hub = pm_data.get("hub") if isinstance(pm_data, dict) else None
+            if not isinstance(hub, dict):
+                continue
+            dirty = False
+            for it, r in group:
+                field = it.get("meta_field") or (
+                    "title" if isinstance(hub.get("title"), str) and hub["title"].strip() else "title_ja"
+                )
+                units = [str(hub.get(field) or "")]
+                item_changed = False
+                for patch in r["patches"]:
+                    pos, why = _check_patch(units, patch)
+                    record = {"id": it["id"], "severity": r["severity"], "old": patch["old"], "new": patch["new"]}
+                    if pos is None:
+                        rejected.append({**record, "reason": why})
+                        continue
+                    units[pos] = units[pos].replace(patch["old"], patch["new"], 1)
+                    applied.append(record)
+                    item_changed = True
+                if not item_changed:
+                    continue
+                dirty = True
+                changed.append(it["id"])
+                hub[field] = units[0]
+                it["ja"] = units[0].strip()
+            if dirty and not dry_run:
+                atomic_write_text(path, json.dumps(pm_data, ensure_ascii=False, indent=2) + "\n")
+            continue
         if kind == "para":
             path = paper_dir / "ja/parts" / f"{stem}.ja.txt"
             source = paper_dir / "sections" / f"{stem}.txt"
@@ -467,18 +629,28 @@ def apply_patches(paper_dir: Path, items: list[dict], results: dict[str, dict], 
 # ---------------------------------------------------------------- cross verification
 
 def _with_context(it: dict, by_id: dict[str, dict]) -> dict:
-    """Copy of an item with the neighbouring sentences of adjacent paragraphs."""
+    """Copy of an item with neighbouring sentences, stepping across skipped display-math paragraphs."""
     entry = dict(it)
     if it["kind"] == "para":
-        near = [by_id.get(f"{it['stem']}:{it['index'] + d}") for d in (-1, 1)]
+        near: list[dict | None] = []
+        for direction in (-1, 1):
+            found = None
+            for step in range(1, 6):
+                cand = by_id.get(f"{it['stem']}:{it['index'] + direction * step}")
+                if cand is not None:
+                    found = cand
+                    break
+            near.append(found)
         last = {0: -1, 1: 0}
         for key, src in (("context_en", "en"), ("context_ja", "ja")):
             parts = []
             for side, nb in enumerate(near):
                 if nb:
                     sents = [s for s in re.split(r"(?<=。)|(?<=[.!?])\s+", nb[src]) if s.strip()]
-                    parts.append(sents[last[side]])
-            entry[key] = " … ".join(parts)
+                    if sents:
+                        parts.append(sents[last[side]])
+            if parts:
+                entry[key] = " … ".join(parts)
     return entry
 
 

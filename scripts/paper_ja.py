@@ -22,7 +22,7 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from common import atomic_write_json, configure_utf8_stdio, extract_cell_math_spans, sha256_file  # noqa: E402
+from common import atomic_write_json, configure_utf8_stdio, extract_cell_math_spans, sha256_text  # noqa: E402
 from llm_client import LLM_BACKENDS  # noqa: E402
 from platform_config import resolve_vault_papers_dir  # noqa: E402
 
@@ -72,8 +72,8 @@ def cmd_adopt(paper_dir: Path, stem: str, reason: str) -> dict:
             "result": "manual",
             "reason": reason.strip(),
             "date": str(date.today()),
-            "source_hash": sha256_file(en_tsv),
-            "output_hash": sha256_file(ja_tsv),
+            "source_hash": sha256_text(en_tsv.read_text(encoding="utf-8-sig")),
+            "output_hash": sha256_text(ja_tsv.read_text(encoding="utf-8-sig")),
         }
         atomic_write_json(meta_path, meta)
         return {"adopted": tname, "rows": len(r_ja), "meta": str(meta_path)}
@@ -101,8 +101,8 @@ def cmd_adopt(paper_dir: Path, stem: str, reason: str) -> dict:
         "result": "manual",
         "reason": reason.strip(),
         "date": str(date.today()),
-        "source_hash": sha256_file(en_path),
-        "output_hash": sha256_file(ja_path),
+        "source_hash": sha256_text(en_txt),
+        "output_hash": sha256_text(ja_txt),
     }
     atomic_write_json(meta_path, meta)
     return {"adopted": clean_stem, "paragraphs": len(ja_p), "meta": str(meta_path)}
@@ -139,6 +139,42 @@ def cmd_mark_audited(paper_dir: Path, reviewer: str, note: str = "") -> dict:
     return {"paper_id": doc.paper_id, "reader_trust": load_paper_document(paper_dir).reader_trust, "stamped_files": len(tracked_hashes), "audit_file": str(audit_path)}
 
 
+def _check_output_edit_conflicts(out_dir: Path, *, check_tex: bool = True) -> None:
+    """Mirror `render_obsidian.write_obsidian_bundle` edit checks before writing anything."""
+    md_path = out_dir / "paper.ja.md"
+    dst_tex = out_dir / "paper.ja.tex"
+    state_path = out_dir / ".build-state.json"
+    if not (md_path.is_file() or (check_tex and dst_tex.is_file())):
+        return
+    if not state_path.is_file():
+        raise RuntimeError(
+            f"{out_dir} contains existing output without .build-state.json. "
+            "Pass --overwrite-edits to adopt/overwrite."
+        )
+    try:
+        prev = json.loads(state_path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"{state_path} is corrupted ({exc}). Pass --overwrite-edits to overwrite."
+        ) from None
+    if not isinstance(prev, dict):
+        raise RuntimeError(f"{state_path} is corrupted. Pass --overwrite-edits to overwrite.")
+    if md_path.is_file():
+        cur_md_sha = sha256_text(md_path.read_text(encoding="utf-8-sig"))
+        if prev.get("paper_md_sha256") != cur_md_sha:
+            raise RuntimeError(
+                f"{md_path} has manual edits (hash differs from last build). "
+                "Move personal notes to notes.md or pass --overwrite-edits."
+            )
+    if check_tex and dst_tex.is_file() and prev.get("paper_tex_sha256"):
+        cur_tex_sha = sha256_text(dst_tex.read_text(encoding="utf-8-sig"))
+        if prev.get("paper_tex_sha256") != cur_tex_sha:
+            raise RuntimeError(
+                f"{dst_tex} has manual edits (hash differs from last build). "
+                "Pass --overwrite-edits to overwrite."
+            )
+
+
 def cmd_build(
     paper_dir: Path,
     vault_papers: Path | None,
@@ -149,24 +185,62 @@ def cmd_build(
     update_index: bool = True,
     out_dir: Path | None = None,
     md_flavor: str = "obsidian",
+    allow_verify_errors: bool = False,
 ) -> dict:
     from paper_ir import load_paper_document
     from render_latex import compile_latex_bundle
     from render_obsidian import write_obsidian_bundle
+    from verify_v2 import verify_paper
 
     t0 = time.time()
     doc = load_paper_document(paper_dir)
-    local_out = out_dir.expanduser().resolve() if out_dir is not None else (paper_dir.resolve() / "rebuild/v2")
-    local_out.mkdir(parents=True, exist_ok=True)
+    vf = verify_paper(paper_dir, strict=False)
+    verify_errors = list(vf.get("errors") or [])
+    verify_warnings = list(vf.get("warnings") or [])
+
+    if verify_errors:
+        if not allow_verify_errors:
+            print(f"[verify] {doc.paper_id}: {len(verify_errors)} error(s):", file=sys.stderr)
+            for err in verify_errors:
+                print(f"  - {err}", file=sys.stderr)
+            raise RuntimeError(
+                f"verify failed with {len(verify_errors)} error(s); "
+                f"fix them or pass --allow-verify-errors: {verify_errors[0]}"
+            )
+        print(
+            f"[verify] WARNING: building {doc.paper_id} with {len(verify_errors)} verify error(s) "
+            "(--allow-verify-errors); downgrading reader_trust to 'unverified'.",
+            file=sys.stderr,
+        )
+        for err in verify_errors:
+            print(f"  - {err}", file=sys.stderr)
+        doc.reader_trust = "unverified"
+        doc.prose_trust = "verify_failed"
+
+    all_content_blocks = (*doc.abstract_blocks, *doc.body_blocks, *getattr(doc, "appendix_blocks", ()))
+    placed_tables = sum(1 for b in all_content_blocks if b.kind == "table")
+    placed_figures = sum(1 for b in all_content_blocks if b.kind == "figure")
+
+    latex_build_dir = paper_dir.resolve() / "rebuild/v2"
+    local_out = out_dir.expanduser().resolve() if out_dir is not None else latex_build_dir
+    local_overwrite = overwrite_edits if (out_dir is not None and local_out != latex_build_dir) else True
+    vault_target = (vault_papers.resolve() / doc.paper_id) if vault_papers is not None else None
+
+    # Check edit conflicts on ALL output targets before compiling PDF or writing any file.
+    if not local_overwrite:
+        _check_output_edit_conflicts(local_out, check_tex=True)
+    if vault_target is not None and not overwrite_edits:
+        _check_output_edit_conflicts(vault_target, check_tex=True)
 
     pdf_path: Path | None = None
     tex_path: Path | None = None
     latex_info: dict = {"skipped": True}
 
     if not no_pdf:
+        latex_build_dir.mkdir(parents=True, exist_ok=True)
         rep = compile_latex_bundle(
             doc,
-            build_dir=local_out,
+            build_dir=latex_build_dir,
             columns=1,
             fontsize_pt=fontsize_pt,
             punctuation=punctuation,
@@ -186,19 +260,24 @@ def cmd_build(
         if not rep.ok:
             raise RuntimeError(f"LuaLaTeX compile/character gate failed for {doc.paper_id}: {rep.errors[:5]}")
 
+    local_out.mkdir(parents=True, exist_ok=True)
     local_md = write_obsidian_bundle(
         doc,
         out_dir=local_out,
         pdf_path=pdf_path,
         tex_path=tex_path,
-        overwrite_edits=True,
+        overwrite_edits=local_overwrite,
         punctuation=punctuation,
         md_flavor=md_flavor,
     )
+    if not no_pdf and local_out != latex_build_dir:
+        if (local_out / "paper.ja.pdf").is_file():
+            latex_info["pdf"] = str(local_out / "paper.ja.pdf")
+        if (local_out / "paper.ja.tex").is_file():
+            latex_info["tex"] = str(local_out / "paper.ja.tex")
 
     vault_md: Path | None = None
-    if vault_papers is not None:
-        vault_target = vault_papers.resolve() / doc.paper_id
+    if vault_target is not None:
         vault_md = write_obsidian_bundle(
             doc,
             out_dir=vault_target,
@@ -220,6 +299,11 @@ def cmd_build(
         "inline_math": len(doc.inline_math),
         "tables": len(doc.tables),
         "figures": len(doc.figures),
+        "placed_tables": placed_tables,
+        "placed_figures": placed_figures,
+        "verify_ok": bool(vf.get("ok")),
+        "verify_errors": verify_errors,
+        "verify_warnings_count": len(verify_warnings),
         "local_md": str(local_md),
         "vault_md": str(vault_md) if vault_md else None,
         "latex": latex_info,
@@ -271,6 +355,8 @@ def main(argv: list[str] | None = None) -> int:
     p_tr.add_argument("--md-flavor", choices=("obsidian", "gfm"), default="obsidian", help="Markdown flavor: obsidian (callouts) or gfm (standard GitHub-flavored Markdown)")
     p_tr.add_argument("--no-pdf", action="store_true")
     p_tr.add_argument("--overwrite-edits", action="store_true")
+    p_tr.add_argument("--allow-verify-errors", action="store_true",
+                      help="Build even when verify reports errors (downgrades reader_trust to unverified)")
 
     p_tr.add_argument("--backend", choices=("auto", "local", "api"), default=None, help="default: $PLAMO_BACKEND or local")
     p_tr.add_argument("--gguf", type=Path, default=None)
@@ -291,7 +377,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_am = sub.add_parser("audit-math", help="Check PDF-derived math against page images (audit_math.py)")
     p_am.add_argument("paper_dir", type=Path)
-    p_am.add_argument("--model", default=None)
+    p_am.add_argument("--model", default=None,
+                      help="Vision model (default: auto — claude-sonnet-5-6 with <=1 LLM vendor, claude-opus-5-6 with >=2)")
     for opt in ("--dry-run", "--verify-tex-tags", "--no-cache"):
         p_am.add_argument(opt, action="store_true")
 
@@ -325,6 +412,8 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--md-flavor", choices=("obsidian", "gfm"), default="obsidian", help="Markdown flavor: obsidian (callouts) or gfm (standard GitHub-flavored Markdown)")
     p_build.add_argument("--no-pdf", action="store_true")
     p_build.add_argument("--overwrite-edits", action="store_true")
+    p_build.add_argument("--allow-verify-errors", action="store_true",
+                         help="Build even when verify reports errors (downgrades reader_trust to unverified)")
 
     p_sync = sub.add_parser("sync-all", help="Build & sync existing papers into Obsidian Vault")
     p_sync.add_argument("papers_root", type=Path)
@@ -335,6 +424,8 @@ def main(argv: list[str] | None = None) -> int:
     p_sync.add_argument("--md-flavor", choices=("obsidian", "gfm"), default="obsidian", help="Markdown flavor: obsidian (callouts) or gfm (standard GitHub-flavored Markdown)")
     p_sync.add_argument("--no-pdf", action="store_true")
     p_sync.add_argument("--overwrite-edits", action="store_true")
+    p_sync.add_argument("--allow-verify-errors", action="store_true",
+                        help="Build even when verify reports errors (downgrades reader_trust to unverified)")
 
     p_doc = sub.add_parser("doctor", help="Check Python, TeX, backends, audit CLIs and the vault path")
     p_doc.add_argument("--json", action="store_true")
@@ -443,22 +534,24 @@ def main(argv: list[str] | None = None) -> int:
             overwrite_edits=args.overwrite_edits,
             out_dir=args.out,
             md_flavor=args.md_flavor,
+            allow_verify_errors=args.allow_verify_errors,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "translate":
-        from auto_glossary import generate_glossary, load_glossary_data
+        from auto_glossary import generate_glossary
         from plamo_translate import translate_paper
         from verify_v2 import verify_paper
 
-        if args.auto_glossary and not load_glossary_data(args.paper_dir / "rebuild/glossary.json")[0]:
+        glossary_file = args.paper_dir / "rebuild" / "glossary.json"
+        if args.auto_glossary and not glossary_file.is_file():
             ag_res = generate_glossary(args.paper_dir)
             print(f"[auto-glossary] {len(ag_res['accepted'])} terms -> {ag_res['glossary']}", file=sys.stderr)
         tr_res = translate_paper(args.paper_dir, prefer_size="8b", target_words=900, retranslate=args.retranslate,
                                  backend=args.backend, gguf=args.gguf, api_model=args.api_model, jobs=args.jobs)
         vf_res = verify_paper(args.paper_dir, strict=True)
-        if not vf_res["ok"]:
+        if not vf_res["ok"] and not args.allow_verify_errors:
             print(json.dumps({"translation": tr_res, "verify": vf_res}, ensure_ascii=False, indent=2))
             return 1
         vp = None if args.no_vault else (args.vault_papers if args.vault_papers is not None else (None if args.out is not None else DEFAULT_VAULT_PAPERS))
@@ -471,6 +564,7 @@ def main(argv: list[str] | None = None) -> int:
             overwrite_edits=args.overwrite_edits,
             out_dir=args.out,
             md_flavor=args.md_flavor,
+            allow_verify_errors=args.allow_verify_errors,
         )
         print(json.dumps({"translation": tr_res, "verify": vf_res, "build": b_res}, ensure_ascii=False, indent=2))
         return 0
@@ -493,6 +587,7 @@ def main(argv: list[str] | None = None) -> int:
                     overwrite_edits=args.overwrite_edits,
                     update_index=False,
                     md_flavor=args.md_flavor,
+                    allow_verify_errors=args.allow_verify_errors,
                 )
                 results.append(r)
                 print(f"[OK] {pdir.name} ({r['elapsed_sec']}s)", file=sys.stderr)

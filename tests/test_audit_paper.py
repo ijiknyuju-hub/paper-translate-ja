@@ -98,8 +98,9 @@ class AuditTest(unittest.TestCase):
     def test_skip_table_rows_and_legend(self):
         c = self.items()
         ids = [i["id"] for i in c["items"]]
-        self.assertIn("01-intro:1", c["skipped_non_prose"])
-        self.assertIn("01-intro:2", c["skipped_non_prose"])
+        self.assertIn("01-intro:1", ids)
+        self.assertIn("01-intro:2", ids)
+        self.assertIn("01-intro:7", c["skipped_non_prose"])
         self.assertIn("table-1:r2", ids)
         self.assertIn("table-1:r3", c["skipped_non_prose"])
         self.assertFalse(any("references" in i for i in ids))

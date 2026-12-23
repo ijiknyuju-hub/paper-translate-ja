@@ -137,6 +137,70 @@ TRAILING_MATH_SPACE_RE = re.compile(r"(?:\\(?:quad|qquad|,|;|:|!|\s)|\s)+$")
 _DISPLAY_IM_ENV_RE = re.compile(
     r"\\begin\{(?:aligned|gathered|cases|dcases|matrix|pmatrix|bmatrix|vmatrix|Vmatrix|Bmatrix|array)\}"
 )
+_TEX_MATH_PROTECT_RE = re.compile(
+    r"\\\$"
+    r"|\\begin\{(equation\*?|align\*?|gather\*?|multline\*?)\}[\s\S]*?\\end\{\1\}"
+    r"|\$\$[\s\S]*?\$\$"
+    r"|\$(?:\\.|[^$\\])+\$"
+)
+_THM_ITEM_FOLLOW_FORBID = (
+    r"(?![ \t]*(?:と|および|及び|または|や|の|は|が|を|に|で|から|より|まで|"
+    r"において|によって|に関して|、|，|。|．|\.|,|;|:|\)|）|]))"
+)
+_ROMAN_ITEM_RE = re.compile(
+    r"(?:^|(?<=[\s。．.:：;；]))(?:-\s+)?\((i|ii|iii|iv|v|vi|vii|viii|ix|x)\)" + _THM_ITEM_FOLLOW_FORBID
+)
+_ALPHA_ITEM_RE = re.compile(
+    r"(?:^|(?<=[\s。．.:：;；]))(?:-\s+)?\(([a-h])\)" + _THM_ITEM_FOLLOW_FORBID
+)
+
+
+def _format_theorem_inline_items(tex: str) -> str:
+    """Insert `\\par\\noindent ` before inline `(i)(ii)...` or `(a)(b)...` list items in theorem/proof prose,
+    strictly leaving all `$...$` and display math environments untouched."""
+    parts: list[tuple[bool, str]] = []
+    last = 0
+    for m in _TEX_MATH_PROTECT_RE.finditer(tex):
+        if m.start() > last:
+            parts.append((False, tex[last:m.start()]))
+        parts.append((True, m.group(0)))
+        last = m.end()
+    if last < len(tex):
+        parts.append((False, tex[last:]))
+
+    roman_tags: set[str] = set()
+    alpha_tags: set[str] = set()
+    for is_math, seg in parts:
+        if is_math:
+            continue
+        roman_tags.update(m.group(1) for m in _ROMAN_ITEM_RE.finditer(seg))
+        alpha_tags.update(m.group(1) for m in _ALPHA_ITEM_RE.finditer(seg))
+
+    active_patterns = []
+    if {"i", "ii"} <= roman_tags:
+        active_patterns.append(_ROMAN_ITEM_RE)
+    if {"a", "b"} <= alpha_tags:
+        active_patterns.append(_ALPHA_ITEM_RE)
+    if not active_patterns:
+        return tex
+
+    out: list[str] = []
+    for is_math, seg in parts:
+        if is_math:
+            out.append(seg)
+            continue
+        cur = seg
+        for pat in active_patterns:
+            def _repl(m: re.Match, src: str = cur) -> str:
+                prefix = src[:m.start()]
+                if prefix.rstrip().endswith(r"\par\noindent"):
+                    return m.group(0)
+                return r"\par\noindent " + m.group(0)
+
+            cur = pat.sub(_repl, cur)
+            cur = re.sub(r"[ \t]*\n[ \t]*\\par\\noindent ", "\n\\\\par\\\\noindent ", cur)
+        out.append(cur)
+    return "".join(out)
 
 
 def _extract_unnum_display_im(text: str, doc: PaperDocument) -> str | None:
@@ -995,18 +1059,24 @@ def render_latex_document(
                     head_lbl = mh.group(1).strip()
                     rest = mh.group(2).strip()
             if head_lbl and rest:
-                t_body = attach_inline_footnotes(inject_latex_text(rest, doc, allow_display=True, punctuation=punctuation).strip())
+                t_body = _format_theorem_inline_items(
+                    attach_inline_footnotes(inject_latex_text(rest, doc, allow_display=True, punctuation=punctuation).strip())
+                )
                 lbl_tex = inject_latex_text(head_lbl, doc, allow_display=False, punctuation=punctuation).strip()
                 body_chunks.append(
                     f"\n\n\\par\\vspace{{0.6\\baselineskip}}\\noindent{{\\sffamily\\gtfamily\\bfseries {lbl_tex}}}\\hspace{{0.6\\zw}}{t_body}\\par\\vspace{{0.6\\baselineskip}}\n\n"
                 )
             else:
-                t_body = attach_inline_footnotes(inject_latex_text(raw_t, doc, allow_display=True, punctuation=punctuation).strip())
+                t_body = _format_theorem_inline_items(
+                    attach_inline_footnotes(inject_latex_text(raw_t, doc, allow_display=True, punctuation=punctuation).strip())
+                )
                 body_chunks.append(f"\n\n\\begin{{jathm}}{t_body}\\end{{jathm}}\n\n")
         elif blk.kind == "proof":
             cleaned_prf = TRAILING_QED_RE.sub("", blk.text.strip())
             cleaned_prf = re.sub(r"^証明\s*[.．:：]?\s*", "", cleaned_prf)
-            p_body = attach_inline_footnotes(inject_latex_text(cleaned_prf, doc, allow_display=True, punctuation=punctuation).strip())
+            p_body = _format_theorem_inline_items(
+                attach_inline_footnotes(inject_latex_text(cleaned_prf, doc, allow_display=True, punctuation=punctuation).strip())
+            )
             body_chunks.append(f"\n\n\\begin{{proof}}[\\text{{\\sffamily\\gtfamily\\bfseries 証明}}]{p_body}\\end{{proof}}\n\n")
         else:
             body = attach_inline_footnotes(inject_latex_text(blk.text, doc, allow_display=True, punctuation=punctuation).strip())

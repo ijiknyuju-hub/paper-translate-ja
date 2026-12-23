@@ -80,8 +80,9 @@ def replace_command(s: str, name: str, fn) -> str:
 
 NO_EXPAND = {
     "abstract", "keyword", "title", "author", "date", "section", "subsection", "subsubsection", "paragraph",
-    "item", "label", "ref", "eqref", "cite", "citet", "citep", "footnote", "begin", "end", "caption",
-    "includegraphics", "Halmos", "qed", "maketitle", "par", "hline", "cline",
+    "item", "label", "ref", "eqref", "cite", "citet", "citep", "parencite", "textcite", "autocite", "footcite",
+    "parencites", "textcites", "autocites", "footcites", "cites", "nocite", "subfile", "footnote", "begin",
+    "end", "caption", "includegraphics", "Halmos", "qed", "maketitle", "par", "hline", "cline",
 }
 
 
@@ -411,14 +412,47 @@ def write_tsv(path: Path, rows: list[list[str]]) -> None:
 
 # ---------------------------------------------------------------- text & bibliography
 
-ACCENTS = {"'": "\u0301", "`": "\u0300", '"': "\u0308", "^": "\u0302", "~": "\u0303", "c": "\u0327", "v": "\u030c", "=": "\u0304", "u": "\u0306"}
+ACCENTS = {
+    "'": "\u0301", "`": "\u0300", '"': "\u0308", "^": "\u0302", "~": "\u0303",
+    "c": "\u0327", "v": "\u030c", "=": "\u0304", "u": "\u0306", "H": "\u030b", "r": "\u030a",
+}
+SPECIAL_LETTERS = {
+    "o": "ø", "O": "Ø",
+    "l": "ł", "L": "Ł",
+    "ss": "ß",
+    "ae": "æ", "AE": "Æ",
+    "oe": "œ", "OE": "Œ",
+    "aa": "å", "AA": "Å",
+}
+VERB_RE = re.compile(r"\\verb\*?([^A-Za-z*\s])([^\n]*?)\1")
 
 
-def plain_text(s: str) -> str:
+def _stash_verb(s: str, store: list[str], tag: str = "VERB") -> str:
+    def _repl(m: re.Match) -> str:
+        idx = len(store)
+        store.append(m.group(2))
+        return f"@@{tag}:{idx}@@"
+
+    return VERB_RE.sub(_repl, s)
+
+
+def plain_text(s: str, unknown_envs: list[str] | None = None) -> str:
     """Strip text-mode markup from prose outside math."""
+    verbs: list[str] = []
+    s = _stash_verb(s, verbs, "PTVERB")
     s = re.sub(
-        r"""\\(['`"^~=]|[cvu](?=[\s{]))\s*\{?\\?([A-Za-z])\}?""",
+        r"""\\(['`"^~=]|[cvuHr](?=[\s{]))\s*\{?\\?([A-Za-z])\}?""",
         lambda m: unicodedata.normalize("NFC", m.group(2) + ACCENTS[m.group(1)]),
+        s,
+    )
+    s = re.sub(
+        r"\{\\(ss|ae|AE|oe|OE|aa|AA|[oOlL])\}",
+        lambda m: SPECIAL_LETTERS[m.group(1)],
+        s,
+    )
+    s = re.sub(
+        r"\\(ss|ae|AE|oe|OE|aa|AA|[oOlL])(?![A-Za-z])(?:\{\}|[ \t]+)?",
+        lambda m: SPECIAL_LETTERS[m.group(1)],
         s,
     )
     s = re.sub(r"\\penalty\s*-?\d+[ \t]?", "", s)  # natbib .bbl line-break hints
@@ -437,8 +471,19 @@ def plain_text(s: str) -> str:
     s = re.sub(r"\\([%&#_])", r"\1", s)
     s = re.sub(r"\\[ ,;:!]|(?<!\\)~", " ", s)
     s = s.replace("\\\\", " ")
+
+    def _strip_unknown_env(m: re.Match) -> str:
+        env_name = m.group(2).strip()
+        if unknown_envs is not None and env_name and env_name not in unknown_envs:
+            unknown_envs.append(env_name)
+        return "\n"
+
+    s = re.sub(r"\\(begin|end)\{([^{}]+)\}(?:\[[^\]]*\])?", _strip_unknown_env, s)
     s = re.sub(r"(?<!\\)[{}]", "", s)
-    return re.sub(r"[ \t]{2,}", " ", s)
+    s = re.sub(r"(?<=\S)[ \t]{2,}", " ", s)
+    if verbs:
+        s = re.sub(r"@@PTVERB:(\d+)@@", lambda m: f"`{verbs[int(m.group(1))]}`", s)
+    return s
 
 
 def _command_args(tex: str, name: str) -> list[str]:
@@ -535,7 +580,7 @@ def parse_bibliography(bbl: str) -> tuple[dict[str, tuple[str, str]], list[str]]
 # ================================================================ ingest
 
 COMMENT_RE = re.compile(r"(?<!\\)((?:\\\\)*)%[^\n]*")  # `%` after an even run of backslashes
-INPUT_RE = re.compile(r"\\(?:input|include)\s*\{([^{}]+)\}")
+INPUT_RE = re.compile(r"\\(input|include|subfile)\s*\{([^{}]+)\}")
 DISPLAY_ENVS = (
     "equation", "equation*", "align", "align*", "gather", "gather*",
     "multline", "multline*", "eqnarray", "eqnarray*", "alignat", "alignat*", "flalign", "flalign*",
@@ -609,27 +654,147 @@ def theorem_specs(preamble: str, body: str) -> dict[str, dict]:
     return specs
 
 
+_TEX_NESTED_IF_PRIMITIVES = tuple(
+    sorted(
+        (
+            "if", "iftrue", "ifnum", "ifdim", "ifodd", "ifvmode", "ifhmode", "ifmmode",
+            "ifinner", "ifcat", "ifx", "ifeof", "ifhbox", "ifvbox", "ifvoid", "ifcase",
+            "ifdefined", "ifcsname", "iffontchar", "ifpdf", "ifluatex", "ifxetex",
+        ),
+        key=len,
+        reverse=True,
+    )
+)
+_IFFALSE_TOK_RE = re.compile(
+    r"\\\\"
+    r"|\\newif\s*\\[A-Za-z@]+"
+    r"|\\let\s*\\[A-Za-z@]+\s*=?\s*\\(?:[A-Za-z@]+|.)"
+    r"|\\(def|gdef|edef|xdef|newcommand|renewcommand|providecommand)(?![A-Za-z@])"
+    r"|\\(iffalse)(?![A-Za-z@])"
+    r"|\\(else)(?![A-Za-z@])"
+    r"|\\(fi)(?![A-Za-z@])"
+    r"|\\(" + "|".join(_TEX_NESTED_IF_PRIMITIVES) + r")(?![A-Za-z@])"
+)
+
+
+def _skip_macro_def(tex: str, j: int, kind: str, *, in_iffalse: bool) -> int:
+    """Advance past a macro definition's body so `\\iffalse` inside it is not treated as a conditional."""
+    if kind in ("def", "gdef", "edef", "xdef"):
+        nm = re.match(r"\s*\\(?:[A-Za-z@]+|.)", tex[j:])
+        if not nm:
+            return j
+        k = j + nm.end()
+        pm = re.match(r"[^{}\n]*", tex[k:])
+        k2 = k + (pm.end() if pm else 0)
+        body, end = read_group(tex, k2)
+        if body is not None:
+            return end
+    else:
+        k = j
+        if k < len(tex) and tex[k] == "*":
+            k += 1
+        braced, k2 = read_group(tex, k)
+        if braced is not None:
+            k = k2
+        else:
+            nm = re.match(r"\s*\\[A-Za-z@]+", tex[k:])
+            if not nm:
+                return j
+            k += nm.end()
+        for _ in range(2):
+            opt, k2 = read_group(tex, k, "[", "]")
+            if opt is not None:
+                k = k2
+            else:
+                break
+        body, end = read_group(tex, k)
+        if body is not None:
+            return end
+    if not in_iffalse:
+        nl = tex.find("\n", j)
+        return len(tex) if nl == -1 else nl + 1
+    return j
+
+
+def _strip_iffalse(tex: str) -> str:
+    """Remove `\\iffalse ... \\fi` blocks respecting nested TeX conditionals and top-level `\\else`.
+
+    Failsafe: if an `\\iffalse` is not closed by `\\fi` before EOF, preserve the original trailing text.
+    """
+    out: list[str] = []
+    pos = 0
+    scan = 0
+    depth = 0
+    block_start = 0
+    else_end: int | None = None
+    while m := _IFFALSE_TOK_RE.search(tex, scan):
+        scan = m.end()
+        if m.group(1):  # \def / \gdef / \edef / \xdef / \newcommand / \renewcommand / \providecommand
+            scan = _skip_macro_def(tex, m.end(), m.group(1), in_iffalse=(depth > 0))
+        elif m.group(2):  # \iffalse
+            if depth == 0:
+                block_start = m.start()
+                depth = 1
+                else_end = None
+            else:
+                depth += 1
+        elif m.group(5):  # nested TeX \if... primitive
+            if depth > 0:
+                depth += 1
+        elif m.group(3):  # \else
+            if depth == 1 and else_end is None:
+                else_end = m.end()
+        elif m.group(4):  # \fi
+            if depth > 0:
+                depth -= 1
+                if depth == 0:
+                    out.append(tex[pos:block_start])
+                    if else_end is not None:
+                        out.append(_strip_iffalse(tex[else_end : m.start()]))
+                    pos = m.end()
+                    else_end = None
+    # Whether depth == 0 (normal) or depth > 0 (unclosed \iffalse failsafe), keep tex[pos:].
+    out.append(tex[pos:])
+    return "".join(out)
+
+
 def strip_comments(tex: str) -> str:
-    return COMMENT_RE.sub(r"\1", tex)
+    verbs: list[str] = []
+
+    def _keep_verb(m: re.Match) -> str:
+        idx = len(verbs)
+        verbs.append(m.group(0))
+        return f"\x00STRIPVERB{idx}\x00"
+
+    tex = VERB_RE.sub(_keep_verb, tex)
+    tex = COMMENT_RE.sub(r"\1", tex)
+    tex = re.sub(r"\\begin\{(comment\*?)\}.*?\\end\{\1\}", "", tex, flags=re.S)
+    tex = _strip_iffalse(tex)
+    if verbs:
+        tex = re.sub(r"\x00STRIPVERB(\d+)\x00", lambda m: verbs[int(m.group(1))], tex)
+    return tex
 
 
 def expand_inputs(main_tex: Path, max_depth: int = 8) -> str:
     root_dir = main_tex.parent.resolve()
 
-    def _read_rec(path: Path, depth: int) -> str:
+    def _read_rec(path: Path, depth: int, is_subfile: bool = False) -> str:
         if depth > max_depth:
             return ""
         content = strip_comments(path.read_text(encoding="utf-8-sig", errors="replace"))
+        if is_subfile and re.search(r"\\begin\{document\}", content):
+            _, content = extract_document_body(content)
 
         def _repl(m: re.Match) -> str:
-            rel = m.group(1).strip()
-            cand = root_dir / rel
-            if not cand.suffix:
-                cand = cand.with_suffix(".tex")
-            cand_resolved = cand.resolve()
-            if not cand_resolved.is_relative_to(root_dir) or not cand_resolved.is_file():
-                return m.group(0)
-            return _read_rec(cand_resolved, depth + 1)
+            cmd, rel = m.group(1), m.group(2).strip()
+            for base in (path.parent, root_dir):
+                cand = base / rel
+                if not cand.suffix:
+                    cand = cand.with_suffix(".tex")
+                cand_resolved = cand.resolve()
+                if cand_resolved.is_relative_to(root_dir) and cand_resolved.is_file():
+                    return _read_rec(cand_resolved, depth + 1, is_subfile=(cmd == "subfile"))
+            return m.group(0)
 
         return INPUT_RE.sub(_repl, content)
 
@@ -730,7 +895,7 @@ def resolve_references(s: str, labels: dict[str, str], missing: set[str]) -> str
         cmd, keys = m.group(1), m.group(2).split(",")
         before = m.string[max(0, m.start() - 24): m.start()]
         named = bool(re.search(
-            r"(?:Section|Sect?\.|Figure|Fig\.|Table|Theorem|Lemma|Proposition|Corollary|Definition|Assumption|"
+            r"(?:Section|Sect?\.|Figure|Fig\.|Table|Algorithm|Theorem|Lemma|Proposition|Corollary|Definition|Assumption|"
             r"Appendix|Equation|Eq\.|Eqs\.|Condition)s?[\s~]*(?:\([^()]*\)\s*(?:and|,|-|–)\s*)?$", before, re.I))
         if cmd.lower() == "cref" or cmd == "autoref":
             vals = [one(k, False) for k in keys]
@@ -776,7 +941,7 @@ def ingest_tex_to_paper(main_tex: Path, paper_dir: Path) -> dict:
     cites, references = parse_bibliography(bbl_text) if bbl_text else ({}, [])
 
     body = replace_command(body, "ECHead", lambda a: f"\\section*{{{a}}}")
-    body = re.sub(r"\\(?:ECSwitch|Halmos|qed|bibliographystyle\{[^{}]*\}|bibliography\{[^{}]*\})(?![A-Za-z])", "", body)
+    body = re.sub(r"\\(?:ECSwitch|Halmos|qed|bibliographystyle\{[^{}]*\}|bibliography\{[^{}]*\}|nocite\s*\*?\s*\{[^{}]*\})(?![A-Za-z])", "", body)
     body = re.sub(r"\\(?:begin|end)\{(?:center|appendices|APPENDICES|APPENDIX|minipage\*?)\}(?:\[[^\]]*\])?(?:\{[^{}]*\\(?:columnwidth|textwidth|linewidth)\})?", "", body) if "\\begin{figure" not in body else body
     body = re.sub(r"\\(?:begin|end)\{(?:appendices|APPENDICES|APPENDIX)\}", "", body)
 
@@ -787,9 +952,10 @@ def ingest_tex_to_paper(main_tex: Path, paper_dir: Path) -> dict:
     body = re.sub(r"\\IEEEnonumber(?![A-Za-z])", r"\\nonumber", body)
     body = re.sub(r"\\appendix(?![A-Za-z])", "", body)
 
-    # ---- figures and tables -> standalone markers + caption paragraphs
-    counters = {"figure": 0, "table": 0}
+    # ---- figures, tables and algorithms -> standalone markers / structured blocks
+    counters = {"figure": 0, "table": 0, "algorithm": 0}
     asset_captions: dict[str, str] = {}
+    unknown_envs: list[str] = []
 
     def _captions(env: str) -> list[tuple[str, list[str]]]:
         out = []
@@ -851,6 +1017,8 @@ def ingest_tex_to_paper(main_tex: Path, paper_dir: Path) -> dict:
         return "".join(out)
 
     def _clean_cell(cell: str) -> str:
+        verbs: list[str] = []
+        cell = _stash_verb(cell, verbs, "CVERB")
         spans: list[str] = []
 
         def keep(mm: re.Match) -> str:
@@ -860,7 +1028,10 @@ def ingest_tex_to_paper(main_tex: Path, paper_dir: Path) -> dict:
         cell = re.sub(r"(?<!\\)\$(.+?)(?<!\\)\$|\\\((.+?)\\\)", keep, cell, flags=re.S)
         cell = _prose(expand_macros(cell, macros))
         cell = re.sub(r"\s+", " ", cell).strip()
-        return re.sub(r"@@C(\d+)@@", lambda mm: spans[int(mm.group(1))], cell)
+        cell = re.sub(r"@@C(\d+)@@", lambda mm: spans[int(mm.group(1))], cell)
+        if verbs:
+            cell = re.sub(r"@@CVERB:(\d+)@@", lambda mm: f"`{verbs[int(mm.group(1))]}`", cell)
+        return cell
 
     def _table(m: re.Match) -> str:
         env = m.group(2)
@@ -878,9 +1049,46 @@ def ingest_tex_to_paper(main_tex: Path, paper_dir: Path) -> dict:
             rows += parse_tabular(tb, _clean_cell)
         width = max(len(r) for r in rows)
         write_tsv(paper_dir / "rebuild/tables" / f"table-{k}.tsv", [r + [""] * (width - len(r)) for r in rows])
-        notes = []
+        notes: list[str] = []
         rest = env
         rest = replace_command(rest, "NOTES", lambda a: (notes.append(a), "")[1])
+
+        def _take_tablenotes(tm: re.Match) -> str:
+            opt = tm.group(1) or ""
+            inner = tm.group(2)
+            item_pat = re.compile(r"\\item(?![A-Za-z])")
+            matches = list(item_pat.finditer(inner))
+            if not matches:
+                cleaned = inner.strip()
+                if cleaned:
+                    notes.append(cleaned)
+                return ""
+            parts: list[str] = []
+            lead = re.sub(
+                r"\\(?:small|footnotesize|normalsize|scriptsize|tiny)(?![A-Za-z])\s*",
+                "",
+                inner[: matches[0].start()],
+            ).strip()
+            if lead:
+                parts.append(lead)
+            for idx, im in enumerate(matches):
+                lbl, j = read_group(inner, im.end(), "[", "]")
+                seg_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(inner)
+                seg = inner[j:seg_end].strip()
+                piece = f"{lbl.strip()} {seg}".strip() if (lbl is not None and lbl.strip()) else seg
+                if piece:
+                    parts.append(piece)
+            if parts:
+                joiner = " " if "para" in opt.lower() else "\n"
+                notes.append(joiner.join(parts))
+            return ""
+
+        rest = re.sub(
+            r"\\begin\{tablenotes\}(?:\[([^\]]*)\])?(.*?)\\end\{tablenotes\}",
+            _take_tablenotes,
+            rest,
+            flags=re.S,
+        )
         for start, end, _ in reversed(find_tabulars(rest)):
             tail = rest[end:]
             fm = re.search(r"\\footnotesize(?![A-Za-z])(.*?)(?=\}|\\end\{|$)", tail, re.S)
@@ -888,6 +1096,153 @@ def ingest_tex_to_paper(main_tex: Path, paper_dir: Path) -> dict:
                 notes.append(fm.group(1).strip())
         note = "".join(f"{n}\n\n" for n in notes)
         return f"\n\n@@CAPTION:{k}@@{para}\n\n⟦TABLE:{k}⟧\n\n{note}"
+
+    _ALG_CMD_RE = re.compile(
+        r"\\(KwIn|KwData|KwOut|KwResult|REQUIRE|Require|ENSURE|Ensure|STATE|Statex|State|"
+        r"RETURN|Return|PRINT|Print|COMMENT|Comment|tcc|tcp|"
+        r"WHILE|While|ENDWHILE|EndWhile|FORALL|ForAll|FOREACH|ForEach|FOR|For|ENDFOR|EndFor|"
+        r"ELSIF|ElsIf|ElseIf|uElseIf|lElseIf|IF|If|uIf|lIf|ELSE|Else|lElse|ENDIF|EndIf|"
+        r"REPEAT|Repeat|UNTIL|Until|LOOP|Loop|ENDLOOP|EndLoop|"
+        r"Function|EndFunction|Procedure|EndProcedure)(?![A-Za-z])"
+    )
+
+    def _format_algorithm_body(src: str) -> str:
+        s = re.sub(r"\\begin\{algorithmic\}(?:\[[^\]]*\])?|\\end\{algorithmic\}", "\n", src)
+        s = re.sub(r"\\(?:DontPrintSemicolon|SetAlgoLined|LinesNumbered|BlankLine)(?![A-Za-z])", "\n", s)
+        s = re.sub(r"\\SetKwInOut(?![A-Za-z])\s*\{[^{}]*\}\s*\{[^{}]*\}", "", s)
+        s = s.replace(r"\;", "\n")
+        out_parts: list[str] = []
+        pos = 0
+        while True:
+            m = _ALG_CMD_RE.search(s, pos)
+            if not m:
+                out_parts.append(s[pos:])
+                break
+            out_parts.append(s[pos : m.start()])
+            cmd = m.group(1)
+            j = m.end()
+            cl = cmd.lower()
+            if cl in ("kwin", "kwdata", "kwout", "kwresult"):
+                arg, j2 = read_group(s, j)
+                lbl = {"kwin": "Input", "kwdata": "Input", "kwout": "Output", "kwresult": "Result"}[cl]
+                if arg is not None:
+                    out_parts.append(f"\n{lbl}: {arg.strip()}\n")
+                    pos = j2
+                else:
+                    out_parts.append(f"\n{lbl}: ")
+                    pos = j
+            elif cl in ("require", "ensure"):
+                out_parts.append(f"\n{cl.capitalize()}: ")
+                pos = j
+            elif cl in ("state", "statex"):
+                out_parts.append("\n- ")
+                pos = j
+            elif cl in ("return", "print"):
+                arg, j2 = read_group(s, j)
+                if arg is not None:
+                    out_parts.append(f"\n{cl.capitalize()} {arg.strip()}\n")
+                    pos = j2
+                else:
+                    out_parts.append(f"\n{cl.capitalize()} ")
+                    pos = j
+            elif cl in ("comment", "tcc", "tcp"):
+                _, j = read_group(s, j, "[", "]")
+                arg, j2 = read_group(s, j)
+                if arg is not None:
+                    out_parts.append(f" // {arg.strip()}")
+                    pos = j2
+                else:
+                    pos = j
+            elif cl in ("while", "for", "forall", "foreach", "if", "uif", "lif", "elsif", "elseif", "uelseif", "lelseif"):
+                cond, j2 = read_group(s, j)
+                if cond is None:
+                    out_parts.append(f"\n{cl} ")
+                    pos = j
+                else:
+                    kw_map = {
+                        "while": ("while", "do", "end while"),
+                        "for": ("for", "do", "end for"),
+                        "forall": ("for all", "do", "end for"),
+                        "foreach": ("for each", "do", "end for"),
+                        "if": ("if", "then", "end if"),
+                        "uif": ("if", "then", ""),
+                        "lif": ("if", "then", "end if"),
+                        "elsif": ("else if", "then", ""),
+                        "elseif": ("else if", "then", ""),
+                        "uelseif": ("else if", "then", ""),
+                        "lelseif": ("else if", "then", ""),
+                    }
+                    head, tail_kw, end_kw = kw_map[cl]
+                    body_arg, j3 = read_group(s, j2)
+                    if body_arg is not None:
+                        inner_fmt = _format_algorithm_body(body_arg)
+                        follows_else = bool(re.match(r"\s*\\(?:Else|ElsIf|uElse|lElse)(?![A-Za-z])", s[j3:]))
+                        closer = f"\n{end_kw}\n" if (end_kw and not follows_else) else "\n"
+                        out_parts.append(f"\n{head} {cond.strip()} {tail_kw}\n{inner_fmt}{closer}")
+                        pos = j3
+                    else:
+                        out_parts.append(f"\n{head} {cond.strip()} {tail_kw}\n")
+                        pos = j2
+            elif cl in ("else", "lelse"):
+                body_arg, j2 = read_group(s, j)
+                if body_arg is not None:
+                    inner_fmt = _format_algorithm_body(body_arg)
+                    out_parts.append(f"\nelse\n{inner_fmt}\nend if\n")
+                    pos = j2
+                else:
+                    out_parts.append("\nelse\n")
+                    pos = j
+            elif cl == "until":
+                cond, j2 = read_group(s, j)
+                if cond is not None:
+                    out_parts.append(f"\nuntil {cond.strip()}\n")
+                    pos = j2
+                else:
+                    out_parts.append("\nuntil ")
+                    pos = j
+            elif cl in ("function", "procedure"):
+                fn_name, j2 = read_group(s, j)
+                fn_args, j3 = read_group(s, j2) if fn_name is not None else (None, j)
+                if fn_name is not None and fn_args is not None:
+                    out_parts.append(f"\n{cl} {fn_name.strip()}({fn_args.strip()})\n")
+                    pos = j3
+                elif fn_name is not None:
+                    out_parts.append(f"\n{cl} {fn_name.strip()}\n")
+                    pos = j2
+                else:
+                    out_parts.append(f"\n{cl} ")
+                    pos = j
+            else:
+                end_map = {
+                    "endwhile": "end while",
+                    "endfor": "end for",
+                    "endif": "end if",
+                    "repeat": "repeat",
+                    "loop": "loop",
+                    "endloop": "end loop",
+                    "endfunction": "end function",
+                    "endprocedure": "end procedure",
+                }
+                out_parts.append(f"\n{end_map.get(cl, cl)}\n")
+                pos = j
+        lines = [ln.strip() for ln in "".join(out_parts).splitlines() if ln.strip()]
+        return "\n".join(lines)
+
+    def _algorithm(m: re.Match) -> str:
+        env = m.group(2)
+        caps = _captions(env)
+        cap = " ".join(c for c, _ in caps)
+        lbs = [l for _, ls in caps for l in ls] or re.findall(r"\\label\{([^{}]+)\}", env)
+        counters["algorithm"] += 1
+        k = str(counters["algorithm"])
+        for lb in lbs:
+            label_to_eqnum[lb] = f"Algorithm {k}"
+        header = f"Algorithm {k}: {cap}" if cap else f"Algorithm {k}"
+        body_src = replace_command(env, "caption", lambda _a: "")
+        body_src = re.sub(r"\\label\{[^{}]+\}", "", body_src)
+        steps = _format_algorithm_body(body_src)
+        lines = [header] + ([steps] if steps else [])
+        return "\n\n" + "\n".join(lines) + "\n\n"
 
     equations: dict[str, str] = {}
     eq_row_tags: dict[str, list[str]] = {}
@@ -931,6 +1286,51 @@ def ingest_tex_to_paper(main_tex: Path, paper_dir: Path) -> dict:
             inline_math[key] = clean
         return f"⟦IM:{im_by_tex[clean]}⟧"
 
+    def _extract_tag(s: str) -> tuple[str | None, str]:
+        tm = re.search(r"\\tag\*?(?![A-Za-z])", s)
+        if not tm:
+            return None, s
+        arg, end = read_group(s, tm.end())
+        if arg is None:
+            return None, s
+        return arg.strip(), (s[: tm.start()] + " " + s[end:]).strip()
+
+    def _normalize_eq_tag(raw: str) -> str:
+        s = raw.strip()
+        for _ in range(4):
+            prev = s
+            if len(s) >= 2 and s[0] == "$" and s[-1] == "$":
+                s = s[1:-1].strip()
+            elif s.startswith(r"\(") and s.endswith(r"\)"):
+                s = s[2:-2].strip()
+            elif s.startswith(r"\ensuremath"):
+                inner, end = read_group(s, len(r"\ensuremath"))
+                if inner is not None and not s[end:].strip():
+                    s = inner.strip()
+            if s == prev:
+                break
+        for cmd in ("text", "textrm", "mathrm", "mathbf", "textbf", "mathit", "textit", "mathsf", "mathcal", "boldsymbol", "operatorname"):
+            s = replace_command(s, cmd, lambda a: a)
+        sym_map = {
+            "star": "star", "ast": "ast", "dagger": "dagger", "ddagger": "ddagger",
+            "prime": "prime", "diamond": "diamond", "circ": "circ", "bullet": "bullet",
+            "sharp": "sharp", "flat": "flat",
+        }
+        s = re.sub(r"\\([A-Za-z]+)", lambda m: sym_map.get(m.group(1), m.group(1)), s)
+        s = s.replace("'", "p").replace("*", "star")
+        s = re.sub(r"\s+", "-", s)
+        s = re.sub(r"[^A-Za-z0-9._-]+", "", s)
+        s = re.sub(r"-{2,}", "-", s).strip(".-_")
+        return s
+
+    def _unique_eq_key(candidate: str) -> str:
+        if candidate not in equations:
+            return candidate
+        idx = 2
+        while f"{candidate}-{idx}" in equations:
+            idx += 1
+        return f"{candidate}-{idx}"
+
     def reg_eq(env_name: str, inner: str, inline_context: bool = False) -> str:
         nonlocal eq_counter
         clean = _math(inner)
@@ -955,10 +1355,9 @@ def ingest_tex_to_paper(main_tex: Path, paper_dir: Path) -> dict:
                     r_labels = re.findall(r"\\label\{([^{}]+)\}", r)
                     has_nonum = bool(re.search(r"\\(?:nonumber|notag)\b", r))
                     r_clean = re.sub(r"\\(?:label\{[^{}]+\}|nonumber\b|notag\b)", "", r).strip()
-                    t_m = re.search(r"\\tag\*?\{([^{}]+)\}", r_clean)
-                    if t_m:
-                        num = t_m.group(1).strip()
-                        r_clean = re.sub(r"\\tag\*?\{[^{}]+\}", "", r_clean).strip()
+                    raw_tag, r_clean = _extract_tag(r_clean)
+                    if raw_tag is not None:
+                        num = _normalize_eq_tag(raw_tag) or next_num()
                         row_nums.append(num)
                     elif not has_nonum and r_clean:
                         num = next_num()
@@ -981,7 +1380,7 @@ def ingest_tex_to_paper(main_tex: Path, paper_dir: Path) -> dict:
                 if not row_nums:
                     tok = reg_im(rf"\displaystyle {combined_tex}")
                     return f" {tok} " if inline_context else f"\n\n{tok}\n\n"
-                tag_key = f"{row_nums[0]}-{row_nums[-1]}" if len(row_nums) > 1 else row_nums[0]
+                tag_key = _unique_eq_key(f"{row_nums[0]}-{row_nums[-1]}" if len(row_nums) > 1 else row_nums[0])
                 equations[tag_key] = combined_tex
                 if len(cleaned_rows) > 1:
                     eq_row_tags[tag_key] = per_row_tags
@@ -990,10 +1389,9 @@ def ingest_tex_to_paper(main_tex: Path, paper_dir: Path) -> dict:
 
         labels = re.findall(r"\\label\{([^{}]+)\}", clean)
         clean_no_lbl = re.sub(r"\\(?:label\{[^{}]+\}|nonumber\b|notag\b)", "", clean).strip()
-        tag_m = re.search(r"\\tag\*?\{([^{}]+)\}", clean_no_lbl)
-        if tag_m:
-            num = tag_m.group(1).strip()
-            clean_no_lbl = re.sub(r"\\tag\*?\{[^{}]+\}", "", clean_no_lbl).strip()
+        raw_tag, clean_no_lbl = _extract_tag(clean_no_lbl)
+        if raw_tag is not None:
+            num = _unique_eq_key(_normalize_eq_tag(raw_tag) or next_num())
         else:
             num = next_num()
         if env_name.startswith("align") or env_name.startswith("eqnarray"):
@@ -1062,45 +1460,190 @@ def ingest_tex_to_paper(main_tex: Path, paper_dir: Path) -> dict:
 
         both = re.compile(env_pat.pattern + r"|@@PROTBLOCK:(\d+)@@|@@SUBEQB@@((?:\s*\\label\{[^{}]+\})*)|(@@SUBEQE@@)", re.S)
         out = both.sub(_dispatch, chunk)
+        verbs: list[str] = []
+        out = _stash_verb(out, verbs, "PMVERB")
         sep = "\n" if inside_block else "\n\n"
         out = re.sub(r"(?<!\\)\\\[(.*?)\\\]", lambda m: sep + reg_im(rf"\displaystyle {m.group(1)}") + sep, out, flags=re.S)
         out = re.sub(r"\$\$(.+?)\$\$", lambda m: sep + reg_im(rf"\displaystyle {m.group(1)}") + sep, out, flags=re.S)
         out = re.sub(r"\\\((.+?)\\\)", lambda m: reg_im(m.group(1)), out, flags=re.S)
         out = re.sub(r"(?<!\\)\$(?!\$)(.+?)(?<!\\)\$", lambda m: reg_im(m.group(1)), out, flags=re.S)
         out = _prose(expand_macros(out, macros))
+        if verbs:
+            out = re.sub(r"@@PMVERB:(\d+)@@", lambda m: f"`{verbs[int(m.group(1))]}`", out)
         if inside_block:
             # Collapse blank lines inside a single theorem/proof so it stays one coherent paragraph
             out = re.sub(r"\n\s*\n+", "\n", out.strip())
         return out
 
-    def _cite(m: re.Match) -> str:
-        cmd, keys = m.group(1), [k.strip() for k in m.group(2).split(",")]
+    def _format_cite(cmd: str, keys: list[str]) -> str:
         if not all(k in cites for k in keys):
             return "[" + ", ".join(keys) + "]"
-        if cmd == "citet":
+        if cmd in ("citet", "textcite", "textcites"):
             return "; ".join(f"{cites[k][0]} ({cites[k][1]})" for k in keys)
         joined = "; ".join(f"{cites[k][0]}, {cites[k][1]}" for k in keys)
         return joined if cmd == "citealp" else f"({joined})"
 
+    def _cite(m: re.Match) -> str:
+        cmd, keys = m.group(1), [k.strip() for k in m.group(2).split(",") if k.strip()]
+        return _format_cite(cmd, keys)
+
+    def _cites_multi(m: re.Match) -> str:
+        cmd = m.group(1)
+        keys = [k.strip() for grp in re.findall(r"\{([^{}]+)\}", m.group(2)) for k in grp.split(",") if k.strip()]
+        return _format_cite(cmd, keys)
+
+    def _to_roman(n: int) -> str:
+        vals = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"),
+                (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")]
+        res = []
+        for v, sym in vals:
+            while n >= v:
+                res.append(sym)
+                n -= v
+        return "".join(res) or str(n)
+
+    def _to_alpha(n: int) -> str:
+        res = []
+        while n > 0:
+            n, r = divmod(n - 1, 26)
+            res.append(chr(ord("a") + r))
+        return "".join(reversed(res)) or "a"
+
+    def _format_enum_label(opt: str, n: int) -> str:
+        pat = opt.strip()
+        if "label=" in pat:
+            idx = pat.index("label=") + len("label=")
+            braced, _ = read_group(pat, idx)
+            if braced is not None:
+                pat = braced.strip()
+            else:
+                pat = pat[idx:].split(",", 1)[0].strip()
+        if r"\roman*" in pat:
+            return pat.replace(r"\roman*", _to_roman(n))
+        if r"\Roman*" in pat:
+            return pat.replace(r"\Roman*", _to_roman(n).upper())
+        if r"\alph*" in pat:
+            return pat.replace(r"\alph*", _to_alpha(n))
+        if r"\Alph*" in pat:
+            return pat.replace(r"\Alph*", _to_alpha(n).upper())
+        if r"\arabic*" in pat:
+            return pat.replace(r"\arabic*", str(n))
+        if pat:
+            if re.search(r"(?<![A-Za-z])i(?![A-Za-z])", pat) and not re.search(r"[a-hj-zA-Z]", pat):
+                return re.sub(r"(?<![A-Za-z])i(?![A-Za-z])", _to_roman(n), pat, count=1)
+            if re.search(r"(?<![A-Za-z])I(?![A-Za-z])", pat) and not re.search(r"[a-zA-HJ-Z]", pat):
+                return re.sub(r"(?<![A-Za-z])I(?![A-Za-z])", _to_roman(n).upper(), pat, count=1)
+            if re.search(r"(?<![A-Za-z])a(?![A-Za-z])", pat) and not re.search(r"[b-zA-Z]", pat):
+                return re.sub(r"(?<![A-Za-z])a(?![A-Za-z])", _to_alpha(n), pat, count=1)
+            if re.search(r"(?<![A-Za-z])A(?![A-Za-z])", pat) and not re.search(r"[a-zB-Z]", pat):
+                return re.sub(r"(?<![A-Za-z])A(?![A-Za-z])", _to_alpha(n).upper(), pat, count=1)
+            if re.search(r"(?<!\d)1(?!\d)", pat):
+                return re.sub(r"(?<!\d)1(?!\d)", str(n), pat, count=1)
+        return f"{n}."
+
+    _LIST_TOK_RE = re.compile(r"\\(begin|end)\{(itemize|enumerate|description)\}|\\(item)(?![A-Za-z])")
+
+    def _convert_lists(s: str) -> str:
+        out_parts: list[str] = []
+        stack: list[dict] = []
+        pos = 0
+        while True:
+            m = _LIST_TOK_RE.search(s, pos)
+            if not m:
+                out_parts.append(s[pos:])
+                break
+            seg = s[pos : m.start()]
+            if stack:
+                seg = seg.rstrip(" \t\n")
+            out_parts.append(seg)
+            j = m.end()
+            if m.group(1) == "begin":
+                opt, j2 = read_group(s, j, "[", "]")
+                if not stack:
+                    out_parts.append("\n\n")
+                stack.append({"env": m.group(2), "opt": opt or "", "count": 0})
+                while j2 < len(s) and s[j2] in " \t\n":
+                    j2 += 1
+                pos = j2
+            elif m.group(1) == "end":
+                if stack:
+                    stack.pop()
+                if not stack:
+                    out_parts.append("\n\n")
+                while stack and j < len(s) and s[j] in " \t\n":
+                    j += 1
+                pos = j
+            else:  # \item
+                opt, j2 = read_group(s, j, "[", "]")
+                while j2 < len(s) and s[j2] in " \t":
+                    j2 += 1
+                indent = "  " * max(0, len(stack) - 1)
+                prefix = "\n" if (out_parts and not out_parts[-1].endswith("\n")) else ""
+                if stack:
+                    top = stack[-1]
+                    if top["env"] == "description":
+                        if opt is not None and opt.strip():
+                            out_parts.append(f"{prefix}{indent}- {opt.strip()}: ")
+                        else:
+                            out_parts.append(f"{prefix}{indent}- ")
+                    elif top["env"] == "enumerate":
+                        top["count"] += 1
+                        if opt is not None and opt.strip():
+                            out_parts.append(f"{prefix}{indent}{opt.strip()} ")
+                        else:
+                            out_parts.append(f"{prefix}{indent}{_format_enum_label(top['opt'], top['count'])} ")
+                    else:
+                        if opt is not None and opt.strip():
+                            out_parts.append(f"{prefix}{indent}- {opt.strip()} ")
+                        else:
+                            out_parts.append(f"{prefix}{indent}- ")
+                else:
+                    if opt is not None and opt.strip():
+                        out_parts.append(f"\n- {opt.strip()} ")
+                    else:
+                        out_parts.append("\n- ")
+                pos = j2
+        return "".join(out_parts)
+
     def _prose(out: str) -> str:
         out = replace_command(out, "footnote", _take_footnote)
+        out = re.sub(r"\\nocite\s*\*?\s*\{[^{}]*\}", "", out)
         out = re.sub(r"\\par(?![A-Za-z])", "\n\n", out)
-        # Lists: itemize / enumerate -> bullet lines
-        out = re.sub(r"\\begin\{(?:itemize|enumerate)\}(?:\[[^\]]*\])?", "\n", out)
-        out = re.sub(r"\\end\{(?:itemize|enumerate)\}", "\n", out)
-        out = re.sub(r"\\item(?![A-Za-z])(?:\[([^\]]+)\])?\s*", lambda m: f"\n- {m.group(1)} " if m.group(1) else "\n- ", out)
-        out = re.sub(r"\\(cite[a-zA-Z]*)\*?\s*(?:\[[^\]]*\]\s*){0,2}\{([^{}]+)\}", _cite, out)
-        out = re.sub(r"\\begin\{(?:center|flushleft|flushright|minipage)\}|\\end\{(?:center|flushleft|flushright|minipage)\}", "", out)
+        out = _convert_lists(out)
+        out = re.sub(
+            r"\\((?:paren|text|auto|foot|smart)?cites)\*?\s*(?:\([^)]*\)\s*){0,2}((?:\s*(?:\[[^\]]*\]\s*){0,2}\{[^{}]+\})+)",
+            _cites_multi,
+            out,
+        )
+        out = re.sub(
+            r"\\((?:paren|text|auto|foot|smart|super|full)?cite[a-zA-Z]*)\*?\s*(?:\[[^\]]*\]\s*){0,2}\{([^{}]+)\}",
+            _cite,
+            out,
+        )
+        out = re.sub(r"\\(?:begin|end)\{(?:quote|quotation)\}", "\n\n", out)
+        out = re.sub(
+            r"\\begin\{(?:center|flushleft|flushright|minipage\*?|singlespace|onehalfspace|doublespace|spacing|sloppypar)\}(?:\[[^\]]*\])?(?:\{[^{}]*\})?"
+            r"|\\end\{(?:center|flushleft|flushright|minipage\*?|singlespace|onehalfspace|doublespace|spacing|sloppypar)\}",
+            "",
+            out,
+        )
         # keep commands whose braces are consumed later (refs, labels, headings)
         held: list[str] = []
         out = re.sub(
             r"\\(?:(?:Cref|cref|autoref|eqref|ref|label)\*?\{[^{}]*\}|(?:section|subsection|subsubsection)\*?\{(?:[^{}]|\{[^{}]*\})*\})",
             lambda m: (held.append(m.group(0)), f"@@H{len(held) - 1}@@")[1], out)
-        out = plain_text(out)
+        out = plain_text(out, unknown_envs=unknown_envs)
         return re.sub(r"@@H(\d+)@@", lambda m: held[int(m.group(1))], out)
 
     body = re.sub(r"\\begin\{(figure\*?)\}(?:\[[^\]]*\])?(.*?)\\end\{\1\}", _figure, body, flags=re.S)
     body = re.sub(r"\\begin\{(table\*?)\}(?:\[[^\]]*\])?(.*?)\\end\{\1\}", _table, body, flags=re.S)
+    body = re.sub(r"\\begin\{(algorithm\*?)\}(?:\[[^\]]*\])?(.*?)\\end\{\1\}", _algorithm, body, flags=re.S)
+    body = re.sub(
+        r"\\begin\{algorithmic\}(?:\[[^\]]*\])?(.*?)\\end\{algorithmic\}",
+        lambda m: "\n\n" + _format_algorithm_body(m.group(1)) + "\n\n",
+        body,
+        flags=re.S,
+    )
     abstract_tex = replace_command(abstract_tex, "footnote", _take_footnote) if abstract_tex else ""
     body = replace_command(body, "footnote", _take_footnote)
 
@@ -1157,7 +1700,15 @@ def ingest_tex_to_paper(main_tex: Path, paper_dir: Path) -> dict:
     def _append_section_footnotes(stem: str, clean_paras: list[str]) -> None:
         if not processed_footnotes:
             return
-        for m_fn in re.finditer(r"\[\^(\d+)\]", "\n".join(clean_paras)):
+        scan_chunks: list[str] = []
+        for p in clean_paras:
+            scan_chunks.append(p)
+            for tm in re.finditer(r"⟦TABLE:([A-Za-z0-9._-]+)⟧", p):
+                tid = tm.group(1)
+                tsv_path = paper_dir / "rebuild/tables" / f"table-{tid}.tsv"
+                if tsv_path.is_file():
+                    scan_chunks.append(tsv_path.read_text(encoding="utf-8-sig"))
+        for m_fn in re.finditer(r"\[\^(\d+)\]", "\n".join(scan_chunks)):
             fn_num = int(m_fn.group(1))
             if fn_num in processed_footnotes and fn_num not in emitted_fn_nums:
                 emitted_fn_nums.add(fn_num)
@@ -1286,6 +1837,9 @@ def ingest_tex_to_paper(main_tex: Path, paper_dir: Path) -> dict:
             json.dumps({"terms": [], "symbols": []}, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         newline="\n")
+
+    for env_name in unknown_envs:
+        fig_warnings.append(f"unknown environment stripped (content preserved): {env_name}")
 
     return {
         "paper_dir": str(paper_dir),
