@@ -148,6 +148,8 @@ for all $t > 0$.
         assert "Lead paragraph before first section" in all_text
         assert "(2)" in all_text and "(3)" in all_text
 
+        if platform_config.resolve_lualatex_bin() is None:
+            raise unittest.SkipTest("no LaTeX engine")
         rep = compile_latex_bundle(doc, pdir / "out")
         assert rep.ok, f"LaTeX compile failed: {rep.errors}"
 

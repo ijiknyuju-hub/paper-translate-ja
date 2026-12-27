@@ -18,6 +18,7 @@ import pymupdf as fitz
 
 import audit_math as am
 import paper_ja
+import platform_config
 from paper_ir import load_paper_document, math_audit_hashes, math_stamp_valid
 
 LEAD = ["Alpha passengers board the vehicle with value", "Bravo drivers then report another quantity"]
@@ -82,6 +83,9 @@ def mock_vision(printed_on_page_2: str = "x^i", blind: bool = False):
     return vision
 
 
+needs_lualatex = unittest.skipIf(platform_config.resolve_lualatex_bin() is None, "no LaTeX engine")
+
+
 class AuditMathTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -101,6 +105,7 @@ class AuditMathTest(unittest.TestCase):
         self.assertEqual({c["mutation"] for c in canaries}, set(am.MUTATIONS))
         self.assertTrue(all(c["latex"] != c["original"] for c in canaries))
 
+    @needs_lualatex
     def test_split_one_page_then_stamp(self):
         report = am.audit_math(self.paper, vision=mock_vision())
         self.assertTrue(report["passed"], report["unresolved"])
@@ -116,6 +121,7 @@ class AuditMathTest(unittest.TestCase):
             f.write("\nLater edit.\n")
         self.assertFalse(math_stamp_valid(self.paper))
 
+    @needs_lualatex
     def test_lualatex_and_safety_reject(self):
         for bad, reason in ((r"\frac{x", "does not compile"), (r"\directlua{os.exit()}", "unsafe")):
             report = am.audit_math(self.paper, vision=mock_vision(bad))
@@ -128,6 +134,7 @@ class AuditMathTest(unittest.TestCase):
         report = am.audit_math(self.paper, vision=mock_vision(blind=True))
         self.assertEqual((report["math_canary_recall"], report["passed"], report["applied"]), (0.0, False, []))
 
+    @needs_lualatex
     def test_replaced_symbol_is_swept(self):
         eqs = {"1": r"s \in \mathcal{F}_1", "2": r"t \in \mathcal{F}_2", "3": r"p \le q + r'_{i}"}
         (self.paper / "rebuild/equations.json").write_text(json.dumps({"equations": eqs}), encoding="utf-8")
@@ -238,6 +245,7 @@ class AuditMathTest(unittest.TestCase):
         non_canary_counts = sorted(len(b) for b in seen_batches)
         self.assertEqual(non_canary_counts[0], 1)
 
+    @needs_lualatex
     def test_cache_integrates_with_symbol_sweep(self):
         eqs = {"1": r"s \in \mathcal{F}_1", "2": r"t \in \mathcal{F}_2", "3": r"p \le q + r'_{i}"}
         (self.paper / "rebuild/equations.json").write_text(json.dumps({"equations": eqs}), encoding="utf-8")
