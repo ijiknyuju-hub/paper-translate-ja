@@ -459,8 +459,19 @@ def plain_text(s: str, unknown_envs: list[str] | None = None) -> str:
     s = replace_command(s, "makecell", lambda a: a.replace("\\\\", " "))
     s = replace_command(s, "href", lambda a: "")
     s = replace_command(s, "textcolor", lambda a: "")
-    for cmd in ("emph", "textit", "textbf", "textrm", "textsf", "texttt", "textsc", "mbox", "url", "underline", "text"):
+    for cmd in ("bibinfo", "bibfield"):
+        s = replace_command(s, cmd, lambda a: "")
+    s = replace_command(
+        s,
+        "doi",
+        lambda a: (f"doi:{a.strip()}" if a.strip() and not a.strip().lower().startswith(("doi", "http")) else a.strip()),
+    )
+    for cmd in (
+        "emph", "textit", "textbf", "textrm", "textsf", "texttt", "textsc", "mbox", "url", "underline", "text",
+        "natexlab", "enquote", "bibnamefont", "bibfnamefont", "citenamefont", "path", "eprint",
+    ):
         s = replace_command(s, cmd, lambda a: a)
+    s = re.sub(r"\\urlprefix(?![A-Za-z])\s*", "", s)
     s = re.sub(r"\\(?:hspace|vspace)\*?\{[^{}]*\}", " ", s)
     s = re.sub(r"\\(?:it|bf|em|rm|sf|tt|sc|itshape|bfseries|small|footnotesize|normalsize|scriptsize|large)(?![A-Za-z])\s*", "", s)
     s = re.sub(
@@ -883,7 +894,7 @@ def number_structure(body: str, specs: dict[str, dict], labels: dict[str, str]) 
     return body
 
 
-def resolve_references(s: str, labels: dict[str, str], missing: set[str]) -> str:
+def resolve_references(s: str, labels: dict[str, str], missing: set[str], *, in_math: bool = False) -> str:
     def one(lb: str, number_only: bool) -> str:
         v = labels.get(lb.strip())
         if v is None:
@@ -904,11 +915,16 @@ def resolve_references(s: str, labels: dict[str, str], missing: set[str]) -> str
             for k in keys:
                 is_eq = labels.get(k.strip(), "").startswith("Equation")
                 if cmd == "eqref":
-                    v = one(k, named or not is_eq)
+                    v = one(k, in_math or named or not is_eq)
                     vals.append(v if v.startswith(("(", "Equation")) else f"({v})")
                 else:
-                    vals.append(one(k, named or is_eq))
-        return vals[0] if len(vals) == 1 else ", ".join(vals[:-1]) + " and " + vals[-1]
+                    vals.append(one(k, in_math or named or is_eq))
+        joined = vals[0] if len(vals) == 1 else ", ".join(vals[:-1]) + " and " + vals[-1]
+        if in_math and re.search(r"[A-Za-z]", joined):
+            open_br = before.count("{") - before.count("}")
+            if open_br <= 0:
+                return rf"\text{{{joined}}}"
+        return joined
 
     return re.sub(r"\\(Cref|cref|autoref|eqref|ref)\*?\{([^{}]+)\}", repl, s)
 
@@ -1653,9 +1669,10 @@ def ingest_tex_to_paper(main_tex: Path, paper_dir: Path) -> dict:
     abs_processed = process_math_and_macros(abstract_tex) if abstract_tex else ""
     body_processed = process_math_and_macros(body_with_prot, inside_block=False)
 
-    def _resolve_refs(s: str) -> str:
-        s = resolve_references(s, label_to_eqnum, missing_refs)
-        return re.sub(r"[ \t]*\\label\{[^{}]+\}", "", s)
+    def _resolve_refs(s: str, *, in_math: bool = False) -> str:
+        s = resolve_references(s, label_to_eqnum, missing_refs, in_math=in_math)
+        s = re.sub(r"[ \t]*\\label\{[^{}]+\}", "", s)
+        return re.sub(r"\n(?:[ \t]*\n)+", "\n", s) if in_math else s
 
     processed_footnotes: dict[int, str] = {}
     idx_fn = 0
@@ -1674,7 +1691,7 @@ def ingest_tex_to_paper(main_tex: Path, paper_dir: Path) -> dict:
     processed_prot = [(k, l, _resolve_refs(t)) for (k, l, t) in processed_prot]
     for store in (equations, inline_math):
         for key in store:
-            store[key] = _resolve_refs(store[key])
+            store[key] = _resolve_refs(store[key], in_math=True)
     for tsv_file in sorted((paper_dir / "rebuild/tables").glob("*.tsv")):
         tsv_file.write_text(_resolve_refs(tsv_file.read_text(encoding="utf-8-sig")), encoding="utf-8", newline="\n")
     title_clean = re.sub(r"\s+", " ", plain_text(expand_macros(raw_title, macros))).strip()

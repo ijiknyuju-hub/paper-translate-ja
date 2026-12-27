@@ -38,14 +38,20 @@ INTRO_START_RE = re.compile(
     r"^(?:#{1,4}\s*)?(?:1\.?\s*(?:はじめに|序論|緒言|Introduction)|I\.\s*(?:はじめに|序論|Introduction)|第\s*1\s*節)",
     re.I,
 )
+_THM_PARTICLE_FORBID = (
+    r"(?:は|が|に|で|を|と(?!くに|りわけ|きには|きは|き[、，\s　])|の|も(?!し|ちろん|っとも)|や|へ|より|から|まで|では|には|とは|において|における|"
+    r"について|による|によって|に関して|に対する|および|及び|または|、|，)"
+)
+_THM_TITLE_PARENS = r"(?:（(?:[^（）\n]|（[^（）\n]*）){1,160}）|\((?:[^()\n]|\([^()\n]*\)){1,160}\))"
 THEOREM_JA = re.compile(
     r"^(命題|定理|補題|系|仮定|定義|注釈|備考|注|例)(?:"
     r"\s*([A-Z](?:[.．]\d+)+[a-z]?|[A-Z]?\d+(?:[.．]\d+)*[a-z]?|(?-i:[IVXL]+))(?![A-Za-z0-9]|[.．]\d)"
-    r"(?:[.．:：](?!\d)|\s*[（(]|\s*$|[\s　]+(?!(?:は|が|に|で|を|と|の|も|や|より|から|では|において|および|及び|または|、|，)))"
-    r"|(?![\s　]*(?:\d|[A-Z][.．]\d|[A-Z]\d|[A-Z]\b|[IVXL]+\b))(?:[.．:：](?!\d)|\s*[（(]|\s*$)"
+    rf"(?:[.．:：](?!\d)|\s*{_THM_TITLE_PARENS}(?![\s　]*{_THM_PARTICLE_FORBID})|\s*$"
+    rf"|[\s　]+(?!{_THM_PARTICLE_FORBID}|{_THM_TITLE_PARENS}[\s　]*{_THM_PARTICLE_FORBID}))"
+    rf"|(?![\s　]*(?:\d|[A-Z][.．]\d|[A-Z]\d|[A-Z]\b|[IVXL]+\b))(?:[.．:：](?!\d)|\s*{_THM_TITLE_PARENS}(?![\s　]*{_THM_PARTICLE_FORBID})|\s*$)"
     r")"
 )
-PROOF_JA = re.compile(r"^(証明)(?:[\s　.．:：（(]| of |\S{0,15}の証明)")
+PROOF_JA = re.compile(r"^(証明)(?:[\s　.．。:：（(]| of |\S{0,15}の証明)")
 CAPTION_JA = re.compile(
     r"^(?:図|表|Fig(?:ure)?\.?|Table)\s*([A-Z]?\d+(?:\.\d+)?(?!\.?\d)|(?-i:[IVXL]+)(?![A-Za-z]))"
     # untranslated prose such as `Figure 1 shows ...` is not a caption either
@@ -603,8 +609,19 @@ def _classify_paragraph(
                           asset_key=structure_hint.get("asset_key"),
                           part_stem=part_stem, para_index=para_idx)]
         if h_kind == "footnote":
-            fn_m = FOOTNOTE_JA.match(para.strip())
-            fnum = fn_m.group(1) if fn_m else str(structure_hint.get("num", ""))
+            hint_num = str(structure_hint.get("num") or "").strip()
+            fn_m = FOOTNOTE_JA.match(para.strip()) or re.match(r"^\[\^?(\d+)\]:\s*(.+)$", para.strip(), re.S)
+            if fn_m is None:
+                bare_m = re.match(r"^(\d+)(?:[.)](?!\d))?\s+(.+)$", para.strip(), re.S)
+                if bare_m is not None:
+                    b_num = bare_m.group(1)
+                    en_s = en_para.strip()
+                    en_ok = (not en_s) or bool(
+                        re.match(rf"^(?:\[\^?{re.escape(b_num)}\]:?|{re.escape(b_num)}(?:[.)](?!\d))?)\s+", en_s)
+                    )
+                    if (not hint_num or b_num == hint_num) and en_ok:
+                        fn_m = bare_m
+            fnum = fn_m.group(1) if fn_m else hint_num
             ftxt = fn_m.group(2).strip() if fn_m else para.strip()
             if fnum:
                 return [Block(kind="footnote", text=ftxt, footnote_num=fnum,

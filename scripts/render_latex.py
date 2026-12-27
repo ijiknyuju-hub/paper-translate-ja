@@ -594,6 +594,7 @@ def _normalize_math_for_unicode_math(latex: str) -> str:
         out = out[1:-1].strip()
     out = re.sub(r"\\tag\*?\{[^{}]*\}", "", out).strip()
     out = GREEK_GLUED_UPPER_RE.sub(r"\\\1 \2", out)
+    out = re.sub(r"\n(?:[ \t]*\n)+", "\n", out)
     return out
 
 
@@ -737,9 +738,27 @@ def _format_display_equation(norm_body: str, eq_num: str, row_tags: list[str] | 
     )
 
 
+_CELL_MATH_ONLY_RE = re.compile(
+    r"\\begin\{(equation\*?|align\*?|gather\*?|multline\*?)\}[\s\S]*?\\end\{\1\}"
+    r"|\$\$[\s\S]*?\$\$"
+    r"|(?<!\\)\$(?:\\.|[^$\\])+\$"
+)
+
+
 def _bold_cell(cell: str) -> str:
-    """Markdown `**bold**` left in a (already escaped) table cell -> \\textbf{}."""
-    return re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", lambda m: "\\textbf{" + m.group(1) + "}", cell)
+    """Markdown `**bold**` left in a (already escaped) table cell -> \\textbf{}, leaving `$math$` untouched."""
+    saved: list[str] = []
+
+    def _stash(m: re.Match) -> str:
+        idx = len(saved)
+        saved.append(m.group(0))
+        return f"\x00MATH{idx}\x00"
+
+    masked = _CELL_MATH_ONLY_RE.sub(_stash, cell)
+    bolded = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", lambda bm: "\\textbf{" + bm.group(1) + "}", masked)
+    for idx, orig in enumerate(saved):
+        bolded = bolded.replace(f"\x00MATH{idx}\x00", orig)
+    return bolded
 
 
 def _render_latex_table(table: TableData, doc: PaperDocument, two_column: bool, punctuation: str = "academic") -> str:
@@ -1082,9 +1101,14 @@ def render_latex_document(
         elif blk.kind == "proof":
             cleaned_prf = TRAILING_QED_RE.sub("", blk.text.strip())
             cleaned_prf = re.sub(r"^証明\s*[.．:：。]?\s*", "", cleaned_prf)
-            p_body = _format_theorem_inline_items(
-                attach_inline_footnotes(inject_latex_text(cleaned_prf, doc, allow_display=True, punctuation=punctuation).strip())
-            )
+            rendered_prf = inject_latex_text(cleaned_prf, doc, allow_display=True, punctuation=punctuation).strip()
+            rendered_prf = re.sub(
+                r"(?:\s*\$(?:\\square|\\mdlgwhtsquare|\\blacksquare|\\mdlgblksquare|\\qed)\$\s*)+([.．。]?)$",
+                r"\1",
+                rendered_prf,
+            ).strip()
+            rendered_prf = re.sub(r"([.．。])[.．。]+$", r"\1", rendered_prf)
+            p_body = _format_theorem_inline_items(attach_inline_footnotes(rendered_prf))
             body_chunks.append(f"\n\n\\begin{{proof}}[\\text{{\\sffamily\\gtfamily\\bfseries 証明}}]{p_body}\\end{{proof}}\n\n")
         else:
             body = attach_inline_footnotes(inject_latex_text(blk.text, doc, allow_display=True, punctuation=punctuation).strip())

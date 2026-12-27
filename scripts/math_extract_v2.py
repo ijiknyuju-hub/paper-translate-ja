@@ -60,15 +60,20 @@ LIST_ITEM_RE = re.compile(r"^\s*(?:[•◦▪‣]|\(?[ivxlcdm]+\)|\d+[.)])\s+(?=
 
 MATH_FONT_V2 = re.compile(
     r"math|cmmi|cmsy|cmex|msam|msbm|mtsy|mtex|mtmi|mtsyn|rtxmi|txsy|txex|symbol|stix|"
-    r"advp4c|advmath|advsymbol|euex|eufm|eurm|eusm|universalmath|lucidamath|fourier",
+    r"advp4c|advmath|advsymbol|advpsmp|advpsmsam|advpsmsbm|advgreek|advpi|"
+    r"euex|eufm|eurm|eusm|universalmath|lucidamath|fourier",
+    re.I,
+)
+CUSTOM_SYM_FONT_RE = re.compile(
+    r"advp4c|advmath|advsymbol|advpsmp|advpsmsam|advgreek|advpi|cmex|txex",
     re.I,
 )
 ITALIC_V2 = re.compile(
-    r"italic|ital$|gulliv-i|(?:^|[-_])(?:ti|it|i)$|oblique|slanted|cmmi|mtmi|rtxmi",
+    r"italic|ital$|gulliv-i|(?:^|[-_.])(?:ti|it|i)$|oblique|slanted|cmmi|mtmi|rtxmi",
     re.I,
 )
 CAL_FONT_RE = re.compile(r"cmsy|txsy|mtsy|mtsyn|eusm|callig|rsfso|mathscr", re.I)
-BB_FONT_RE = re.compile(r"msbm|bbm|dsrom|blackboard", re.I)
+BB_FONT_RE = re.compile(r"msbm|advpsmsbm|bbm|dsrom|blackboard", re.I)
 BOLD_FONT_RE = re.compile(r"bold|cmb|cmbx|[-_]b(?:x|it)?$|demi|heavy", re.I)
 
 ADVP4C_CHAR_MAP = str.maketrans({"¼": "=", "þ": "+", "ð": "(", "Þ": ")", "À": "−"})
@@ -384,6 +389,9 @@ def read_lines(doc: fitz.Document, pdf_path: Path | None = None) -> list[list[Li
     for p_num, page in enumerate(doc, 1):
         lines: list[Line] = []
         p_vocab = page_vocabs.get(p_num, set())
+        has_rot = bool(page.rotation)
+        rot_mat = page.rotation_matrix if has_rot else None
+        lin_rot = fitz.Matrix(rot_mat.a, rot_mat.b, rot_mat.c, rot_mat.d, 0.0, 0.0) if rot_mat is not None else None
         for bi, block in enumerate(page.get_text("rawdict", flags=flags)["blocks"]):
             if block["type"] != 0:
                 continue
@@ -393,9 +401,14 @@ def read_lines(doc: fitz.Document, pdf_path: Path | None = None) -> list[list[Li
                 for span in line["spans"]:
                     boundaries.append(len(glyphs))
                     for ch in span["chars"]:
+                        if rot_mat is not None:
+                            rb = fitz.Rect(ch["bbox"]) * rot_mat
+                            cbbox = [rb.x0, rb.y0, rb.x1, rb.y1]
+                        else:
+                            cbbox = list(ch["bbox"])
                         glyphs.append({
                             "text": ch["c"],
-                            "bbox": list(ch["bbox"]),
+                            "bbox": cbbox,
                             "font": span["font"],
                             "size": span["size"],
                         })
@@ -441,7 +454,13 @@ def read_lines(doc: fitz.Document, pdf_path: Path | None = None) -> list[list[Li
                                 idx,
                                 dict(prev, text=" ", bbox=[prev["bbox"][2], first["bbox"][1], first["bbox"][0], first["bbox"][3]]),
                             )
-                    if line.get("dir", (1, 0)) != (1, 0):
+                    raw_dir = line.get("dir", (1, 0))
+                    if lin_rot is not None:
+                        dp = fitz.Point(raw_dir[0], raw_dir[1]) * lin_rot
+                        is_horiz = abs(dp.x - 1.0) < 0.05 and abs(dp.y) < 0.05
+                    else:
+                        is_horiz = raw_dir == (1, 0)
+                    if not is_horiz:
                         item.flags.append("rotated_text")
                     lines.append(item)
         pages.append(lines)
@@ -495,16 +514,18 @@ def _is_text_box(inside: list[Line]) -> bool:
 def remove_figures(pages: list[list[Line]], doc: fitz.Document):
     kept, dropped = [], []
     for lines, page in zip(pages, doc):
+        rot_mat = page.rotation_matrix if page.rotation else None
         regions = []
         for img in page.get_images():
-            for rect in page.get_image_rects(img):
+            for raw_rect in page.get_image_rects(img):
+                rect = raw_rect * rot_mat if rot_mat is not None else raw_rect
                 vis = rect & page.rect
                 w, h = vis.width / page.rect.width, vis.height / page.rect.height
                 if w * h < 0.5 and not (w >= 0.8 and h >= 0.5):  # else: scanned-page background layer
                     regions.append(rect)
         clusters: list[tuple[fitz.Rect, int]] = []
         for d in page.get_drawings():
-            rect = fitz.Rect(d["rect"])
+            rect = fitz.Rect(d["rect"]) * rot_mat if rot_mat is not None else fitz.Rect(d["rect"])
             cnt = sum(4 if it[0] == "re" else 1 for it in d["items"])
             if rect.width > page.rect.width * 0.95 and rect.height > page.rect.height * 0.95:
                 continue
@@ -1097,12 +1118,14 @@ def classify_glyph_char_and_style(raw_ch: str, font: str) -> tuple[str, str]:
         style = "cal"
     elif u_style:
         style = u_style
+    elif CUSTOM_SYM_FONT_RE.search(font):
+        # Custom-encoded 3B2/Advent/TeX-extension symbol & math fonts map codepoints to non-standard glyphs;
+        # keep style='sym' unconditionally so auto-resolve sends them to Vision sheets instead of guessing.
+        style = "sym"
     elif BOLD_FONT_RE.search(font):
         style = "bold"
     elif ITALIC_V2.search(font):
         style = "italic"
-    elif "advp4c" in font.lower() or "cmex" in font.lower() or "txex" in font.lower():
-        style = "sym"
     else:
         style = "roman"
     return ch, style
@@ -1110,10 +1133,14 @@ def classify_glyph_char_and_style(raw_ch: str, font: str) -> tuple[str, str]:
 
 def collect_horizontal_bars(page: fitz.Page) -> list[tuple[float, float, float, float]]:
     bars: list[tuple[float, float, float, float]] = []
+    rot_mat = page.rotation_matrix if page.rotation else None
     for d in page.get_drawings():
         r = d.get("rect")
-        if r is not None and (r.x1 - r.x0) >= 1.8 and (r.y1 - r.y0) <= 3.2:
-            bars.append((r.x0, r.y0, r.x1, r.y1))
+        if r is None:
+            continue
+        vr = fitz.Rect(r) * rot_mat if rot_mat is not None else fitz.Rect(r)
+        if (vr.x1 - vr.x0) >= 1.8 and (vr.y1 - vr.y0) <= 3.2:
+            bars.append((vr.x0, vr.y0, vr.x1, vr.y1))
     return bars
 
 

@@ -79,7 +79,7 @@ uv run --script "$S/paper_ja.py" audit-math "$P"
 ```bash
 uv run --script "$S/paper_ja.py" translate "$P" --backend api --jobs 4 --auto-glossary
 # Obsidian を使わず任意フォルダへ出す場合：--out ./output/<id>
-# 手修正を採るとき：uv run --script "$S/paper_ja.py" adopt "$P" <stem> --reason "<理由>"
+# 手修正を採るとき（章 stem または表 table-1 等）：uv run --script "$S/paper_ja.py" adopt "$P" <stem|table-k> --reason "<理由>"
 # 既存訳の再組版のみ：uv run --script "$S/paper_ja.py" build "$P" --overwrite-edits
 ```
 

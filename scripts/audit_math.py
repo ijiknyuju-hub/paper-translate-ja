@@ -389,6 +389,12 @@ def collect_items(paper_dir: Path, doc) -> dict:
     for cid, value in resolved.items():
         if isinstance(value, str) and value not in ("drop", "false"):
             cids_by_latex[squash(value)].append(cid)
+    def _occ_alive(cid: str, occ: dict) -> bool:
+        b_id = occ.get("block")
+        if not b_id or b_id not in block_text:
+            return True
+        return f"⟦MC:{cid}⟧" in block_text[b_id]
+
     for key, latex in inline.items():
         occs = uses.get(key, [])
         if not occs:
@@ -397,7 +403,7 @@ def collect_items(paper_dir: Path, doc) -> dict:
         covered: set[int] = set()
         cids = cids_by_latex.get(squash(latex), [])
         for cid in cids:
-            occ_list = candidates[cid].get("occurrences", [])
+            occ_list = [o for o in candidates[cid].get("occurrences", []) if _occ_alive(cid, o)]
             for occ in occ_list if risky else occ_list[:1]:
                 if occ["page"] in covered:
                     continue
@@ -442,26 +448,38 @@ def collect_items(paper_dir: Path, doc) -> dict:
         return bool(re.search(r"(?:https?://|www\.)", tail, re.I))
 
     mathy = lambda c: bool(re.search(r":(?:sub|sup)\b|[\u0370-\u03ff]|[=≤≥∑∈]", c.get("signature", "") + c.get("raw", "")))
-    dropped = [(cid, c) for cid, c in candidates.items()
-               if resolved.get(cid) == "drop" and mathy(c) and c.get("occurrences")]
-    for cid, cand in dropped[:MAX_DROP_CHECKS]:
-        occ = cand["occurrences"][0]
+    all_dropped_mathy = [cid for cid, c in candidates.items() if resolved.get(cid) == "drop" and mathy(c) and c.get("occurrences")]
+    dropped = [(cid, c, live_occs) for cid, c in candidates.items()
+               if resolved.get(cid) == "drop" and mathy(c)
+               and (live_occs := [o for o in c.get("occurrences", []) if _occ_alive(cid, o)])]
+    for cid, cand, live_occs in dropped[:MAX_DROP_CHECKS]:
+        occ = live_occs[0]
         add("DROP_CHECK", cid, f"(removed glyphs: {cand.get('raw', '')})", occ["page"], cid_context(cid, occ))
-    kept_text = [(cid, c) for cid, c in candidates.items()
-                 if resolved.get(cid) in (False, "false") and mathy(c) and c.get("occurrences")
-                 and not all(_occ_inside_url(cid, o) for o in c["occurrences"])]
-    for cid, cand in kept_text[:MAX_DROP_CHECKS]:
-        occ = next(o for o in cand["occurrences"] if not _occ_inside_url(cid, o))
+    all_kept_mathy = [cid for cid, c in candidates.items()
+                      if resolved.get(cid) in (False, "false") and mathy(c) and c.get("occurrences")]
+    kept_text = [(cid, c, non_url) for cid, c in candidates.items()
+                 if resolved.get(cid) in (False, "false") and mathy(c)
+                 and (live_occs := [o for o in c.get("occurrences", []) if _occ_alive(cid, o)])
+                 and (non_url := [o for o in live_occs if not _occ_inside_url(cid, o)])]
+    for cid, cand, non_url in kept_text[:MAX_DROP_CHECKS]:
+        occ = non_url[0]
         add("TEXT_CHECK", cid, f"(kept as plain text: {cand.get('raw', '')})", occ["page"], cid_context(cid, occ))
     return {"items": items, "unlocated": unlocated, "uses": uses, "equations": equations, "inline": inline,
-            "census_flagged": sum(bool(v) for v in flags.values())}
+            "census_flagged": sum(bool(v) for v in flags.values()),
+            "superseded_drop_skipped": len(all_dropped_mathy) - len(dropped),
+            "superseded_text_skipped": len(all_kept_mathy) - len(kept_text)}
 
 
 # ---------------------------------------------------------------- M2: page tiles and vision calls
 
 def page_tiles(page) -> list[tuple[str, bytes]]:
     """Overlapping halves (quarters on two-column pages) of the printed area at up to 220 dpi."""
-    boxes = [fitz.Rect(b[:4]) for b in page.get_text("blocks") if b[4].strip()]
+    rot_mat = page.rotation_matrix if page.rotation else None
+    boxes = [
+        (fitz.Rect(b[:4]) * rot_mat if rot_mat is not None else fitz.Rect(b[:4]))
+        for b in page.get_text("blocks")
+        if b[4].strip()
+    ]
     area = fitz.Rect(page.rect)
     if boxes:
         union = fitz.Rect(boxes[0])

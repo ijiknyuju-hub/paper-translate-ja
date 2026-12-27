@@ -240,8 +240,12 @@ ACRONYM_DEF_RE = re.compile(r"\(([A-Z]{2,8}?)s?\)")
 ROMAN_RE = re.compile(r"[IVX]+")
 
 
+_PCT_RANGE_RE = re.compile(r"(?<=\d%)[\-−](?=\d+(?:\.\d+)?%)")
+
+
 def _extract_signed_numbers(text: str) -> Counter:
     cleaned = strip_digit_commas(strip_cell_math_spans(PLACEHOLDER_RE.sub("", text)))
+    cleaned = _PCT_RANGE_RE.sub("–", cleaned)
     return Counter(tok.replace("−", "-") for tok in SIGNED_NUM_RE.findall(cleaned))
 
 

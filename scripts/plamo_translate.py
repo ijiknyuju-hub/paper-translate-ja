@@ -424,6 +424,18 @@ class PlamoApiClient:
                     data = json.load(resp)
                 break
             except urllib.error.HTTPError as exc:
+                if exc.code == 429 and exc.headers is not None:
+                    ra_check = exc.headers.get("Retry-After")
+                    if ra_check:
+                        try:
+                            ra_sec = float(ra_check)
+                        except ValueError:
+                            ra_sec = 0.0
+                        if ra_sec > 120.0:
+                            raise RuntimeError(
+                                f"PLaMo API quota exhausted (HTTP 429, Retry-After={int(ra_sec)}s); "
+                                "use --backend local or wait for quota reset"
+                            ) from None
                 if (exc.code == 429 or 500 <= exc.code < 600) and attempt < max_attempts - 1:
                     retry_after = None
                     if exc.headers is not None:
@@ -813,6 +825,52 @@ def _translate_single_paragraph_robust(
                         s_ja = cand
                         s_ok = True
                         break
+                if not s_ok and s_codes:
+                    # Sub-fallback A: bracket codes as explicit «code» literals
+                    q_sent = s
+                    for c in s_codes:
+                        q_sent = q_sent.replace(c, f"«{c}»")
+                    q_gloss = _matched_glossary_lines(glossary_entries, s) + [f"glossary=«{c}» => «{c}»" for c in s_codes]
+                    cand_q, _ = server.translate_raw(
+                        q_sent, glossary_lines=q_gloss, context_text=context_text, form=form, temperature=0.0
+                    )
+                    cand_q = re.sub(r"\n\s*\n+", " ", cand_q.strip())
+                    for c in s_codes:
+                        cand_q = re.sub(rf"[«《]\s*{re.escape(c)}\s*[»》]", c, cand_q)
+                    if not re.search(r"[«»《》]", cand_q) and all(cand_q.count(c) == s.count(c) for c in s_codes):
+                        s_ja, s_ok = cand_q, True
+                if not s_ok and s_codes:
+                    # Sub-fallback B: split dense multi-token sentence on clause delimiters (`; ` or `, `)
+                    clauses = [cl.strip() for cl in re.split(r"(?<=[;,])\s+", s) if cl.strip()]
+                    if len(clauses) >= 2:
+                        cl_out: list[str] = []
+                        cl_all_ok = True
+                        for cl in clauses:
+                            cl_codes = [c for c in s_codes if c in cl]
+                            cl_plain = re.sub(rf"{re.escape(prefix)}_\d{{2}}", "", cl)
+                            en_words = re.findall(r"[A-Za-z]{2,}", cl_plain)
+                            if not en_words:
+                                cl_out.append(cl.rstrip(",;、，；").strip())
+                                continue
+                            cl_gloss = _matched_glossary_lines(glossary_entries, cl) + [f"glossary={c} => {c}" for c in cl_codes]
+                            cl_ja, _ = server.translate_raw(
+                                cl, glossary_lines=cl_gloss, context_text=context_text, form=form, temperature=0.0
+                            )
+                            cl_ja = re.sub(r"\n\s*\n+", " ", cl_ja.strip()).rstrip("。、，,;；")
+                            cl_ja_plain = re.sub(rf"{re.escape(prefix)}_\d{{2}}", "", cl_ja)
+                            has_ja = bool(re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", cl_ja_plain))
+                            if (
+                                not cl_ja.strip()
+                                or not has_ja
+                                or not all(cl_ja.count(c) == cl.count(c) for c in cl_codes)
+                            ):
+                                cl_all_ok = False
+                                break
+                            cl_out.append(cl_ja)
+                        if cl_all_ok:
+                            cand_cl = "、".join(cl_out) + ("。" if s.endswith(".") else "")
+                            if all(cand_cl.count(c) == s.count(c) for c in s_codes):
+                                s_ja, s_ok = cand_cl, True
                 if not s_ok:
                     ok_all = False
                     break
@@ -938,8 +996,10 @@ def translate_section_with_guard(
         raise RuntimeError(f"{source_path.stem}: placeholder count mismatch after assembly")
 
     # Numeric literal sanity check (warn in meta if minor, fail if catastrophic)
-    en_nums = Counter(NUMBER_RE.findall(strip_digit_commas(PLACEHOLDER_RE.sub("", source_text))))
-    ja_nums = Counter(NUMBER_RE.findall(strip_digit_commas(PLACEHOLDER_RE.sub("", final_ja))))
+    en_num_src = re.sub(r"(?<=\d%)[\-−](?=\d+(?:\.\d+)?%)", "–", strip_digit_commas(PLACEHOLDER_RE.sub("", source_text)))
+    ja_num_src = re.sub(r"(?<=\d%)[\-−](?=\d+(?:\.\d+)?%)", "–", strip_digit_commas(PLACEHOLDER_RE.sub("", final_ja)))
+    en_nums = Counter(NUMBER_RE.findall(en_num_src))
+    ja_nums = Counter(NUMBER_RE.findall(ja_num_src))
     missing_nums = dict(en_nums - ja_nums)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1163,9 +1223,9 @@ def translate_tsv_table(
                     typo_count += holder["typos"]
                     translated_cells += 1
 
-            en_prose_only = strip_cell_math_spans(PLACEHOLDER_RE.sub("", raw))
-            ja_prose_only = strip_cell_math_spans(PLACEHOLDER_RE.sub("", cand))
-            missing_nums = Counter(NUMBER_RE.findall(strip_digit_commas(en_prose_only))) - Counter(NUMBER_RE.findall(strip_digit_commas(ja_prose_only)))
+            en_prose_only = re.sub(r"(?<=\d%)[\-−](?=\d+(?:\.\d+)?%)", "–", strip_digit_commas(strip_cell_math_spans(PLACEHOLDER_RE.sub("", raw))))
+            ja_prose_only = re.sub(r"(?<=\d%)[\-−](?=\d+(?:\.\d+)?%)", "–", strip_digit_commas(strip_cell_math_spans(PLACEHOLDER_RE.sub("", cand))))
+            missing_nums = Counter(NUMBER_RE.findall(en_prose_only)) - Counter(NUMBER_RE.findall(ja_prose_only))
             if missing_nums:  # e.g. "$60–100,000" expanded to "60,000～100,000": report, do not abort (as in body text)
                 numeric_warnings[f"r{r_idx}c{c_idx}"] = dict(missing_nums)
             if (
