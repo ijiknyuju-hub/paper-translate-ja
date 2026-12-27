@@ -704,11 +704,15 @@ def math_audit_hashes(root: Path) -> dict[str, str]:
 
 
 def math_stamp_valid(root: Path) -> bool:
+    from platform_config import is_lightweight_model
+
     path = root / "meta/math_audit.json"
     if not path.is_file():
         return False
     try:
         data = _load_json(path)
+        if is_lightweight_model(str(data.get("model") or "")):
+            return False
         current = math_audit_hashes(root)
         return data.get("passed") is True and "source_pdf" in current and data.get("hashes") == current
     except Exception:
@@ -1103,6 +1107,8 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
         model_raw = _clean_token(status_info.get("model", "")) or default_models.get(backend_raw, backend_raw)
 
     # A7: Hash-verified audit stamp (`meta/audit.json`) guarantees `high` trust auto-invalidates on any edit
+    from platform_config import audit_stamp_uses_lightweight as _stamp_uses_lightweight
+
     audit_json_path = root / "meta/audit.json"
     audit_stamp_valid = False
     ai_stamp_valid = False
@@ -1112,7 +1118,7 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
             current_auditable = auditable_hashes(input_hashes)
             full = bool(current_auditable) and adata.get("hashes") == current_auditable
             ai_only = bool(current_auditable) and adata.get("ai_checked_hashes") == current_auditable
-            if adata.get("trust_level") == "ai_checked":
+            if adata.get("trust_level") == "ai_checked" or _stamp_uses_lightweight(adata):
                 ai_stamp_valid = full or ai_only
             else:
                 audit_stamp_valid = full
@@ -1160,7 +1166,11 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
         if not matches:
             prose_trust = "stale"
         else:  # a full stamp stays "verified" even when unaudited math caps reader_trust
-            prose_trust = "ai_checked" if adata.get("trust_level") == "ai_checked" or "hashes" not in adata else "verified"
+            prose_trust = (
+                "ai_checked"
+                if adata.get("trust_level") == "ai_checked" or "hashes" not in adata or _stamp_uses_lightweight(adata)
+                else "verified"
+            )
     else:
         prose_trust = "legacy" if audit_level == "legacy_v1" else "unverified"
     if prose_trust == "stale":  # text changed after its audit: a math audit alone cannot vouch for it

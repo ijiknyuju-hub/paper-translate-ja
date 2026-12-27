@@ -4,9 +4,24 @@
 
 配布や研究引用の前に、生成された `paper.ja.pdf` 内を `(?)`（未解決参照）と `\`（生の LaTeX 命令漏れ）で検索し、見つかれば取り込みまたはマクロ展開の不具合として直す。
 
-## 1. 監査モードと信頼度ラベル（`reader_trust`）
+## 1. 工程別モデル設定と信頼度ラベル（`reader_trust`）
 
-`paper_ja.py` は訳文監査の状態（`prose_trust`）と数式照合の状態（`math_trust`）を分けて判定し、全体の `reader_trust` を決定する。
+初回セットアップ時に `~/.config/paper-ja/settings.json`（Windows は `%APPDATA%\paper-ja\settings.json` も可）で契約環境に合わせた実モデル ID を固定しておくと、未ログインやプラン対象外モデルへの暗黙フォールバックを防げる（秘密鍵は書かない）。
+
+```json
+{
+  "default_audit_mode": "cross",
+  "models": {
+    "auto_fill": {"llm": "claude", "model": "claude-sonnet-5-6"},
+    "audit_math": {"llm": "claude", "model": "claude-opus-5-6"},
+    "auto_glossary": {"llm": "claude", "model": "claude-sonnet-5-6"},
+    "audit_primary": {"llm": "claude", "model": "claude-opus-5-6"},
+    "audit_verifier": {"llm": "gemini", "model": "gemini-4-neon-high"}
+  }
+}
+```
+
+`paper_ja.py` は訳文監査の状態（`prose_trust`）と数式照合の状態（`math_trust`）を分けて判定し、全体の `reader_trust` を決定する。軽量ティア（`luna`、`haiku`、`flash`、`lite`、`mini`、`nano`、`helium`、`small`）は世代を問わず `audit-math`・`cross` 監査・`high` スタンプの対象外となる。
 
 ```bash
 # 環境に応じた自動選択（2社ログイン済みなら cross、1社のみなら single）
@@ -18,6 +33,12 @@ $PY "$S/paper_ja.py" audit "$P" --mode cross --llm claude --model claude-opus-5-
 
 # 1社契約メンバー（例：Claude Pro のみ）で明示実行する場合
 $PY "$S/paper_ja.py" audit "$P" --mode single --shards 4 --max-repair-rounds 1 --stamp
+
+# T3 Code 等で検証パスをサブエージェント（delegate_task 等）へ非同期委譲する場合
+$PY "$S/paper_ja.py" audit "$P" --emit-verify
+# -> 出力された $P/_scratch/audit-pack/verify_payload.txt だけを別会社の非軽量モデルに読ませて JSON 応答を保存
+$PY "$S/paper_ja.py" audit "$P" --apply-verify "$P/_scratch/audit-pack/verify_reply.json" \
+  --verifier-llm gemini --verifier-model gemini-4-neon-high --stamp
 ```
 
 | 経路 | 訳文監査（`prose_trust`） | 数式照合（`math_trust`） | 最終 `reader_trust` |
@@ -33,18 +54,19 @@ $PY "$S/paper_ja.py" audit "$P" --mode single --shards 4 --max-repair-rounds 1 -
 
 1. 段落と表行に秘匿連番 ID を振り、検出力確認用の人工誤訳（カナリア）を混入する。
 2. 1次監査モデルが並列（既定 `--shards 4`）で英日を照合し、`critical` / `major` の最小置換パッチを適用する（`minor` も適用するときは `--apply-minor`）。
-3. 検証パスを実行する：
-   - `cross`：1次とは別会社のモデルが、適用差分と長文 `ok` 段落の 10% 抜き取りを検証する。
-   - `single`：同一会社の別セッション（文脈を持たない独立呼び出し）が同じ差分＋抜き取り検証を行う（1社契約時の既定モデルは枠消費を抑える `claude-sonnet-5-6`）。`write_stamp` 内でベンダ一致を検査するため、同一会社では `high` は付与されず必ず `ai_checked` になる。
-4. 検証で残存指摘が出た項目だけを1回自動修復し（`--max-repair-rounds 1`）、未解決0・欠落0・カナリア検出率 100%・機械エラー0・検証残存0・`verify --strict` 合格のときだけ `meta/audit.json` にハッシュ束縛スタンプを書く。
+3. 検証パスを実行する（検証側にも盲検カナリアを混入し、ゴム印応答を排除する）：
+   - `cross`：1次とは別会社の非軽量モデルが、適用差分と長文 `ok` 段落の 10% 抜き取り＋検証カナリアを検査する。
+   - `single`：同一会社の別セッション（文脈を持たない独立呼び出し）が同じ差分＋抜き取り＋検証カナリアを検査する（1社契約時の既定モデルは枠消費を抑える `claude-sonnet-5-6`）。`write_stamp` 内でベンダ一致を検査するため、同一会社では `high` は付与されず必ず `ai_checked` になる。
+4. 検証カナリア検出率 100% のうえで残存指摘が出た項目だけを1回自動修復し（`--max-repair-rounds 1`、誤指摘の場合は原文を壊さず未解決として残す）、未解決0・欠落0・1次/検証カナリア検出率 100%・機械エラー0・検証残存0・`verify --strict` 合格のときだけ `meta/audit.json` に実モデル ID つきのハッシュ束縛スタンプを書く。
 
 スタンプ後に訳文・数式・表・図を1箇所でも変更すると `prose_trust: stale` となって `machine_checked` に戻るため、変更後は再度 `audit --stamp` と `build --overwrite-edits` を実行する。
 
 ## 2. `audit` や `audit-math` が通らないときの対処
 
 - **別会社 CLI の未ログインエラー**：`doctor` を実行して `unauthenticated` 表示を確認する。該当 CLI にログインするか（`agy login` / `codex login` / `claude auth login`）、1社契約環境なら `--mode single` を使う。
-- **`canary_recall < 1.0`（カナリア見逃し）**：1次モデルを上位モデル（`--model claude-opus-5-6` 等）に上げて再実行する。失敗時はパッチが本文へ書き込まれない安全設計になっている。
-- **`unresolved`・`missing_ids` が残る**：`$P/_scratch/audit-pack/audit_report_v2.json` の該当 ID を原文と見比べ、`$P/ja/parts/<stem>.ja.txt` を手で直して `$PY "$S/paper_ja.py" adopt "$P" <stem> --reason "<理由>"` で登録し、再実行する。
+- **`canary_recall < 1.0`（1次カナリア見逃し）**：1次モデルを上位モデル（`--model claude-opus-5-6` 等）に上げて再実行する。1次カナリア失敗時はパッチが本文へ書き込まれない。
+- **`verifier_canary_recall < 1.0`（検証カナリア見逃し）**：1次パッチ適用後の検証モデルが盲検カナリアを見逃したため、修復とスタンプを停止している。検証モデルを非軽量の標準・上位モデル（`--verifier-model gemini-4-neon-high` 等）に上げて再実行する。
+- **`unresolved`・`missing_ids`・検証残存が残る**：`$P/_scratch/audit-pack/audit_report_v2.json` の該当 ID（検証役の誤指摘で修復が見送られた箇所を含む）を原文と見比べ、必要なら `$P/ja/parts/<stem>.ja.txt` を手で直して `$PY "$S/paper_ja.py" adopt "$P" <stem> --reason "<理由>"` で登録し、再実行する。
 - **`claude` 未契約環境での PDF 数式照合**：`audit-math` の画像照合は `claude` CLI を使用する。Gemini や Codex 単体契約で PDF 経路を使う場合は、原典 PDF ページ画像（200〜300dpi）と `rebuild/equations.json`・`rebuild/inline-math.json`（上下添字、`\bar` と `\tilde`、分母の範囲、不等号の向き）を目視または契約中のエージェントで照合する。
 
 ## 3. 原論文の誤植・内部不整合（errata）

@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 
 from common import run_utf8
+from platform_config import is_lightweight_model
 
 LLM_BACKENDS = ("claude", "gemini", "openai", "anthropic", "codex")
 VENDORS = {"claude": "anthropic", "anthropic": "anthropic", "gemini": "google", "codex": "openai", "openai": "openai"}
@@ -26,13 +27,15 @@ AGY_LOGIN_HELP = ("agy CLI is not logged in. Run 'agy login' in a terminal, "
 
 
 def vendor_of(backend: str, model: str | None) -> str:
-    name = (model or "").lower()
-    if name.startswith("claude"):
-        return "anthropic"
-    if name.startswith("gemini"):
-        return "google"
-    if name.startswith(("gpt", "o3", "o4")):
-        return "openai"
+    raw = (model or "").strip().lower()
+    tail = raw.rsplit("/", 1)[-1]
+    for cand in (tail, raw):
+        if cand.startswith(("claude", "anthropic.")) or ".anthropic.claude" in cand or "/claude-" in cand:
+            return "anthropic"
+        if cand.startswith(("gemini", "google.")) or ".google.gemini" in cand or "/gemini-" in cand:
+            return "google"
+        if cand.startswith(("gpt", "o1", "o3", "o4", "codex")) or "/gpt-" in cand:
+            return "openai"
     return VENDORS.get(backend, backend)
 
 
@@ -113,10 +116,59 @@ def _agy(prompt: str, model: str, timeout: int) -> tuple[str, dict]:
     return text, data.get("usage") or {}
 
 
+def _resolve_claude_model_id(data: dict, requested: str | None) -> str | None:
+    usage_map = data.get("modelUsage")
+    if isinstance(usage_map, dict) and usage_map:
+        if requested and requested in usage_map:
+            return requested
+        ranked = sorted(
+            usage_map.items(),
+            key=lambda kv: (
+                not is_lightweight_model(kv[0]),
+                ((kv[1].get("outputTokens") or 0) + (kv[1].get("inputTokens") or 0)) if isinstance(kv[1], dict) else 0,
+                (kv[1].get("outputTokens") or 0) if isinstance(kv[1], dict) else 0,
+            ),
+            reverse=True,
+        )
+        if ranked and isinstance(ranked[0][0], str) and ranked[0][0].strip():
+            return ranked[0][0].strip()
+    raw = data.get("model")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return requested
+
+
+def _parse_codex_jsonl_meta(stdout: str) -> tuple[str | None, int | None, int | None]:
+    resolved: str | None = None
+    in_tok: int | None = None
+    out_tok: int | None = None
+    for line in stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        for src in (ev, ev.get("payload") if isinstance(ev.get("payload"), dict) else {}):
+            cand = src.get("model")
+            if resolved is None and isinstance(cand, str) and cand.strip():
+                resolved = cand.strip()
+            usage = src.get("usage")
+            if isinstance(usage, dict):
+                if usage.get("input_tokens") is not None:
+                    in_tok = usage.get("input_tokens")
+                if usage.get("output_tokens") is not None:
+                    out_tok = usage.get("output_tokens")
+    return resolved, in_tok, out_tok
+
+
 def call_llm(backend: str, system: str, user: str, model: str | None = None, timeout: int = 600) -> dict:
-    """Return {"text", "seconds", "input_tokens", "output_tokens", "cost_usd", "tokens_estimated"}."""
+    """Return {"text", "seconds", "input_tokens", "output_tokens", "cost_usd", "tokens_estimated", "resolved_model"}."""
     start = time.monotonic()
     in_tok = out_tok = cost = None
+    resolved_model: str | None = model
     joined = f"{system}\n\n{user}" if system else user
     if backend == "claude":
         cmd = ["claude", "-p", "--output-format", "json", "--tools", "", "--strict-mcp-config",
@@ -137,20 +189,31 @@ def call_llm(backend: str, system: str, user: str, model: str | None = None, tim
         in_tok = sum(u.get(k) or 0 for k in
                      ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")) or None
         out_tok, cost = u.get("output_tokens"), data.get("total_cost_usd")
+        resolved_model = _resolve_claude_model_id(data, model)
     elif backend == "gemini":
         if shutil.which("agy"):
-            text, u = _agy(joined, model or os.environ.get("PAPER_AUDIT_GEMINI_MODEL", "gemini-4-neon-high"), timeout)
+            eff_model = model or os.environ.get("PAPER_AUDIT_GEMINI_MODEL", "gemini-4-neon-high")
+            text, u = _agy(joined, eff_model, timeout)
             in_tok, out_tok = u.get("input_tokens"), u.get("output_tokens")
+            resolved_model = eff_model
         elif shutil.which("gemini"):
             text = _run(["gemini"] + (["-m", model] if model else []) + ["-p", ""], joined, timeout)
+            resolved_model = model
         else:
             raise RuntimeError("gemini backend needs `agy` or `gemini` on PATH")
     elif backend == "codex":
         with tempfile.TemporaryDirectory(prefix="paper-ja-codex-", ignore_cleanup_errors=True) as out_dir:
             last = Path(out_dir) / "last.txt"
-            _run(["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-o", str(last)]
-                 + (["-m", model] if model else []) + ["-"], joined, timeout)
+            stdout = _run(
+                ["codex", "exec", "--json", "--sandbox", "read-only", "--skip-git-repo-check",
+                 "--ephemeral", "-o", str(last)] + (["-m", model] if model else []) + ["-"],
+                joined,
+                timeout,
+            )
             text = last.read_text(encoding="utf-8-sig")
+            ev_model, ev_in, ev_out = _parse_codex_jsonl_meta(stdout)
+            resolved_model = ev_model or model
+            in_tok, out_tok = ev_in, ev_out
     elif backend == "openai":
         base = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
         model = model or os.environ.get("OPENAI_MODEL")
@@ -162,12 +225,15 @@ def call_llm(backend: str, system: str, user: str, model: str | None = None, tim
                      {"model": model, "messages": messages}, timeout)
         text, u = data["choices"][0]["message"]["content"], data.get("usage") or {}
         in_tok, out_tok = u.get("prompt_tokens"), u.get("completion_tokens")
+        resolved_model = (data.get("model") if isinstance(data.get("model"), str) and data.get("model").strip()
+                          else model)
     elif backend == "anthropic":
         key = os.environ.get("ANTHROPIC_API_KEY")
         if not key:
             raise RuntimeError("anthropic backend needs ANTHROPIC_API_KEY")
         base = os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("/")
-        body = {"model": model or "claude-opus-5-6", "max_tokens": 16000,
+        eff_model = model or "claude-opus-5-6"
+        body = {"model": eff_model, "max_tokens": 16000,
                 "messages": [{"role": "user", "content": user}]}
         if system:
             body["system"] = system
@@ -177,6 +243,8 @@ def call_llm(backend: str, system: str, user: str, model: str | None = None, tim
         text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
         u = data.get("usage") or {}
         in_tok, out_tok = u.get("input_tokens"), u.get("output_tokens")
+        resolved_model = (data.get("model") if isinstance(data.get("model"), str) and data.get("model").strip()
+                          else eff_model)
     else:
         raise ValueError(f"unknown backend: {backend}")
     estimated = in_tok is None or out_tok is None
@@ -184,7 +252,8 @@ def call_llm(backend: str, system: str, user: str, model: str | None = None, tim
         in_tok = in_tok or math.ceil(len(joined) / 3)
         out_tok = out_tok or math.ceil(len(text) / 3)
     return {"text": text, "seconds": round(time.monotonic() - start, 2), "input_tokens": in_tok,
-            "output_tokens": out_tok, "cost_usd": cost, "tokens_estimated": estimated}
+            "output_tokens": out_tok, "cost_usd": cost, "tokens_estimated": estimated,
+            "resolved_model": resolved_model}
 
 
 def call_claude_vision(model: str, system: str, content: list[dict], timeout: int = 600) -> tuple[str, dict]:

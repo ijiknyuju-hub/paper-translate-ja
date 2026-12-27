@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 
+import llm_client
 import platform_config
 from common import run_utf8
 from plamo_translate import resolve_api_model
@@ -122,22 +123,140 @@ def _translation_info() -> dict:
     return info
 
 
+def _models_info(llms: dict, settings_info: dict) -> dict:
+    """Summarize effective per-stage (llm, model, source) without importing pymupdf/PIL."""
+    settings = settings_info.get("settings") or {}
+    cfg_models = settings.get("models") or {}
+    vendors = llms.get("vendors") or []
+    avail_backends = set(llms.get("backends") or [])
+    if "agy" in avail_backends:
+        avail_backends.add("gemini")
+    unauth = {u["cli"] for u in llms.get("unauthenticated", [])}
+
+    auto_math = (platform_config.SINGLE_CLAUDE_MODEL if len(vendors) <= 1
+                 else platform_config.AUDIT_MATH_DEFAULT_MODEL)
+    default_llm = platform_config.pick_default_llm(llms)
+
+    stages: dict[str, dict] = {}
+    warnings: list[str] = []
+
+    for stage in ("auto_fill", "audit_math"):
+        sc = cfg_models.get(stage) or {}
+        default_m = platform_config.AUTO_FILL_DEFAULT_MODEL if stage == "auto_fill" else auto_math
+        model = sc.get("model") or default_m
+        source = "settings" if sc.get("model") else "auto"
+        stages[stage] = {"llm": "claude", "model": model, "source": source}
+        if stage == "audit_math" and platform_config.is_lightweight_model(model):
+            warnings.append(f"{stage}: lightweight model {model!r} is rejected by audit-math")
+
+    ag_sc = cfg_models.get("auto_glossary") or {}
+    ag_llm = ag_sc.get("llm") or default_llm
+    ag_model = ag_sc.get("model")
+    stages["auto_glossary"] = {
+        "llm": ag_llm,
+        "model": ag_model or "default",
+        "source": "settings" if ag_sc else "auto",
+    }
+
+    ap_sc = cfg_models.get("audit_primary") or {}
+    av_sc = cfg_models.get("audit_verifier") or {}
+    req_mode = settings.get("default_audit_mode") or "auto"
+    eff_primary_llm = ap_sc.get("llm") or default_llm
+    primary_vendor = llm_client.vendor_of(eff_primary_llm, ap_sc.get("model"))
+    av_same_vendor = (
+        bool(av_sc.get("llm"))
+        and llm_client.vendor_of(av_sc["llm"], av_sc.get("model")) == primary_vendor
+    )
+    if req_mode != "auto":
+        eff_mode = req_mode
+    elif av_sc.get("llm"):
+        eff_mode = "single" if av_same_vendor else "cross"
+    else:
+        eff_mode = "cross" if len(vendors) >= 2 else "single"
+
+    eff_primary_model = ap_sc.get("model") or (
+        platform_config.SINGLE_CLAUDE_MODEL if (eff_mode == "single" and eff_primary_llm == "claude") else None
+    )
+    stages["audit_primary"] = {
+        "llm": eff_primary_llm,
+        "model": eff_primary_model or "default",
+        "source": "settings" if ap_sc else "auto",
+    }
+
+    if eff_mode == "single":
+        if av_sc.get("llm") and av_same_vendor:
+            eff_ver_llm = av_sc["llm"]
+            eff_ver_model = av_sc.get("model") or eff_primary_model
+            ver_source = "settings"
+        else:
+            eff_ver_llm = eff_primary_llm
+            eff_ver_model = eff_primary_model
+            ver_source = "single"
+    else:
+        if av_sc.get("llm"):
+            eff_ver_llm = av_sc["llm"]
+            eff_ver_model = av_sc.get("model")
+            ver_source = "settings"
+            if av_same_vendor:
+                warnings.append("audit_verifier: same vendor as audit_primary contradicts default_audit_mode='cross'")
+        else:
+            order = ("gemini", "codex", "openai") if primary_vendor == "anthropic" else (
+                "claude", "anthropic", "gemini", "codex", "openai"
+            )
+            eff_ver_llm = next((b for b in order if llm_client.VENDORS[b] != primary_vendor and b in avail_backends),
+                               next(b for b in order if llm_client.VENDORS[b] != primary_vendor))
+            eff_ver_model = None
+            ver_source = "auto"
+        if eff_ver_llm == "gemini" and not eff_ver_model and shutil.which("agy"):
+            eff_ver_model = os.environ.get("PAPER_AUDIT_GEMINI_MODEL", platform_config.DEFAULT_GEMINI_AUDIT_MODEL)
+    stages["audit_verifier"] = {
+        "llm": eff_ver_llm,
+        "model": eff_ver_model or "default",
+        "source": ver_source,
+    }
+
+    for stage, info in stages.items():
+        if info["source"] != "settings":
+            continue
+        cli_name = "agy" if (info["llm"] == "gemini" and shutil.which("agy")) else info["llm"]
+        if cli_name in ("claude", "agy", "gemini", "codex"):
+            if not shutil.which(cli_name):
+                warnings.append(f"{stage}: configured CLI {cli_name!r} is not installed")
+            elif cli_name in unauth:
+                hint = platform_config.LOGIN_COMMANDS.get(cli_name, f"{cli_name} login")
+                warnings.append(f"{stage}: configured CLI {cli_name!r} is not logged in (run '{hint}')")
+        if eff_mode == "cross" and stage in ("audit_primary", "audit_verifier"):
+            if platform_config.is_lightweight_model(info["model"]):
+                warnings.append(f"{stage}: lightweight model {info['model']!r} is rejected in cross audit")
+
+    return {"pinned": bool(cfg_models), "stages": stages, "warnings": warnings}
+
+
 def collect(compile_check: bool = False) -> dict:
     llms = platform_config.detect_available_llms()
+    settings_info = platform_config.inspect_user_settings()
     vault = platform_config.resolve_vault_papers_dir()
+    models_info = _models_info(llms, settings_info)
     report = {
         "python": _python_info(),
         "tex": _tex_info(),
         "translation": _translation_info(),
+        "settings": {
+            "path": settings_info["path"],
+            "exists": settings_info["exists"],
+            "ok": settings_info["ok"],
+            "error": settings_info["error"],
+        },
         "audit": {"cli": {n: shutil.which(n) for n in ("claude", "agy", "gemini", "codex")},
                   "vendors": llms["vendors"], "default_mode": llms["default_mode"],
                   "unauthenticated": llms.get("unauthenticated", [])},
+        "models": models_info,
         "vault": {"path": str(vault), "exists": vault.is_dir(), "parent_exists": vault.parent.is_dir()},
     }
     if compile_check:
         report["compile_check"] = _compile_check(report["tex"]["tools"]["lualatex"])
     translation = report["translation"]
-    report["ok"] = (report["python"]["ok"] and report["tex"]["ok"]
+    report["ok"] = (report["python"]["ok"] and report["tex"]["ok"] and settings_info["ok"]
                     and (translation["local_ok"] or translation["api_key_set"])
                     and report.get("compile_check", {}).get("ok", True))
     return report
@@ -169,9 +288,23 @@ def format_table(r: dict) -> str:
         local_detail += " (optional; set PLAMO_API_KEY to use official API)"
     lines.append(row(local_status, "Local", local_detail))
     found = ", ".join(f"{k}={v}" for k, v in au["cli"].items() if v) or "none"
-    lines.append(row(au["default_mode"] != "none", "Audit", f"mode {au['default_mode']}: {found}"))
+    lines.append(row(au["default_mode"] != "none", "Audit", f"mode {au['default_mode']} (auth check only): {found}"))
     if au.get("unauthenticated"):
         lines.append("     unauthenticated: " + ", ".join(f"{u['cli']} (run '{u['hint']}')" for u in au["unauthenticated"]))
+    if "settings" in r and not r["settings"]["ok"]:
+        lines.append(row(False, "Settings", r["settings"]["error"] or "invalid settings.json"))
+    if "models" in r:
+        md = r["models"]
+        st = md["stages"]
+        summary = ", ".join(
+            f"{k}={st[k]['llm']}:{st[k]['model']}{' (pinned)' if st[k]['source'] == 'settings' else ''}"
+            for k in ("auto_fill", "audit_math", "auto_glossary", "audit_primary", "audit_verifier")
+            if k in st
+        )
+        m_tag = "WARN" if md.get("warnings") else ("OK" if md.get("pinned") else "OPT")
+        lines.append(row(m_tag, "Models", summary))
+        for w in md.get("warnings") or []:
+            lines.append(f"     warning: {w}")
     vault_status = "OK" if va["parent_exists"] else "OPT"
     vault_detail = (
         va["path"]

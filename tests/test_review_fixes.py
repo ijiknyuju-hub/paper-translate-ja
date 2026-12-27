@@ -165,7 +165,8 @@ class DefaultLlmTest(_Tmp):
     def test_auto_glossary_without_claude(self):
         (self.root / "sections").mkdir()
         (self.root / "sections/01-a.txt").write_text("The departure rate.\n", encoding="utf-8")
-        with mock.patch("auto_glossary.detect_available_llms", return_value=CLAUDE_FREE), \
+        with mock.patch.dict("os.environ", {"PAPER_JA_CONFIG": "none"}), \
+                mock.patch("auto_glossary.detect_available_llms", return_value=CLAUDE_FREE), \
                 mock.patch("auto_glossary.call_llm_json", return_value={"terms": []}) as call:
             auto_glossary.generate_glossary(self.root, dry_run=True)
         self.assertEqual(call.call_args[0][1], "gemini")

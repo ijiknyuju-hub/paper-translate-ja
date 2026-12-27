@@ -11,7 +11,7 @@ import shutil
 
 from common import atomic_write_json, configure_utf8_stdio
 from llm_client import LLM_BACKENDS, call_llm, parse_json_text
-from platform_config import detect_available_llms, pick_default_llm
+from platform_config import detect_available_llms, load_user_settings, pick_default_llm
 from paper_ir import is_reference_stem, list_table_tsvs
 
 PLACEHOLDER_SPLIT_RE = re.compile(r"(⟦(?:EQ|IM|TABLE|FIG):[A-Za-z0-9._-]+⟧)")
@@ -688,9 +688,35 @@ def merge_glossary(existing, terms: list[dict], typos: list[dict]) -> dict:
     return data
 
 
-def generate_glossary(paper_dir: Path, backend: str | None = None, model: str | None = None, dry_run: bool = False) -> dict:
-    if backend in (None, "auto"):
-        backend = pick_default_llm(detect_available_llms())
+def resolve_glossary_llm(
+    backend: str | None = None,
+    model: str | None = None,
+    *,
+    settings: dict | None = None,
+) -> tuple[str, str | None]:
+    """Resolve `(backend, model)` with CLI > settings.models.auto_glossary > auto, pairing llm with model."""
+    cfg = ((settings or {}).get("models") or {}).get("auto_glossary") or {}
+    cfg_llm = cfg.get("llm")
+    cfg_model = cfg.get("model")
+    if backend not in (None, "", "auto"):
+        eff_llm = backend
+        eff_model = model or (cfg_model if cfg_llm in (None, eff_llm) else None)
+    else:
+        eff_llm = cfg_llm or pick_default_llm(detect_available_llms())
+        eff_model = model or (cfg_model if cfg_llm in (None, eff_llm) else None)
+    return eff_llm, eff_model
+
+
+def generate_glossary(
+    paper_dir: Path,
+    backend: str | None = None,
+    model: str | None = None,
+    dry_run: bool = False,
+    *,
+    settings: dict | None = None,
+) -> dict:
+    eff_settings = load_user_settings(strict=True) if settings is None else settings
+    backend, model = resolve_glossary_llm(backend, model, settings=eff_settings)
     root = Path(paper_dir).resolve()
     excerpt = collect_excerpt(root)
     if not excerpt:
@@ -707,18 +733,27 @@ def generate_glossary(paper_dir: Path, backend: str | None = None, model: str | 
         if g_path.is_file():
             shutil.copy2(g_path, Path(str(g_path) + ".bak"))
         atomic_write_json(g_path, merged)
-    return {"glossary": str(g_path), "accepted": terms, "source_typos": typos, "rejected": rejected, "written": not dry_run}
+    return {"glossary": str(g_path), "llm": backend, "model": model,
+            "accepted": terms, "source_typos": typos, "rejected": rejected, "written": not dry_run}
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("paper_dir", type=Path)
     ap.add_argument("--llm", choices=LLM_BACKENDS + ("auto",), default=None)
     ap.add_argument("--model", default=None)
     ap.add_argument("--dry-run", action="store_true")
     configure_utf8_stdio()
-    ns = ap.parse_args()
-    print(json.dumps(generate_glossary(ns.paper_dir, ns.llm, ns.model, ns.dry_run), ensure_ascii=False, indent=2))
+    ns = ap.parse_args(argv)
+    try:
+        settings = load_user_settings(strict=True)
+    except ValueError as exc:
+        ap.error(str(exc))
+    print(json.dumps(
+        generate_glossary(ns.paper_dir, ns.llm, ns.model, ns.dry_run, settings=settings),
+        ensure_ascii=False,
+        indent=2,
+    ))
     return 0
 
 

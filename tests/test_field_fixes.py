@@ -121,7 +121,8 @@ class AuthTest(unittest.TestCase):
     def test_doctor_line(self):
         llms = {"backends": [], "vendors": [], "default_mode": "none",
                 "unauthenticated": [{"cli": "agy", "hint": "agy login"}]}
-        with mock.patch("doctor.platform_config.detect_available_llms", return_value=llms):
+        with mock.patch.dict("os.environ", {"PAPER_JA_CONFIG": "none"}), \
+                mock.patch("doctor.platform_config.detect_available_llms", return_value=llms):
             self.assertIn("unauthenticated: agy (run 'agy login')", doctor.format_table(doctor.collect()))
 
 

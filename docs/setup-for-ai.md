@@ -50,6 +50,8 @@ JSON から次を確認する。
 2. 出力先
    - Obsidian Vault を使う場合は `PAPER_JA_VAULT_DIR` に Vault 内の `papers` フォルダ絶対パスを設定（未設定時は `Documents/Obsidian Vault/papers` を自動探索）
    - Obsidian を使わない場合は、翻訳時に `--out <出力先>` を指定すればよい
+3. 工程別モデルの固定（`~/.config/paper-ja/settings.json`、Windows は `%APPDATA%\paper-ja\settings.json` も可）
+   - 利用者が契約・ログイン済みの CLI（`claude`、`agy`/`gemini`、`codex` 等）を確認し、軽量ティア（`luna`、`haiku`、`flash`、`lite`、`mini`、`nano`、`helium`、`small`）を除いた実モデル ID を `models`（`auto_fill`、`audit_math`、`auto_glossary`、`audit_primary`、`audit_verifier`）に設定する（1社契約のみなら `default_audit_mode: "single"` と `claude-sonnet-5-6` を設定）。API キー等の秘密情報は `settings.json` に書かない。
 
 ### Step 4. API キーの安全な登録（API 利用時）
 

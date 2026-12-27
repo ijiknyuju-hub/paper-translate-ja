@@ -84,8 +84,11 @@ class AuditTest(unittest.TestCase):
         self.root = make_paper(Path(self.tmp.name))
         self.ja = self.root / "ja/parts/01-intro.ja.txt"
         self.table = self.root / "rebuild/tables-ja/table-1.tsv"
+        self._env = mock.patch.dict("os.environ", {"PAPER_JA_CONFIG": "none"})
+        self._env.start()
 
     def tearDown(self):
+        self._env.stop()
         self.tmp.cleanup()
 
     def items(self):
@@ -230,9 +233,17 @@ class AuditTest(unittest.TestCase):
             return reply(out)
 
         def verifier(system, user):
-            return reply([{"id": i["id"], "status": "mismatch" if "一定値" in i["ja"] else "ok",
-                           "severity": "major" if "一定値" in i["ja"] else "none", "issue": "wrong term"}
-                          for i in items_of(user)])
+            valid_ja = (set(JA) - {JA[4]}) | {"記号 | 意味", "$x$ | 待ち行列長", "総移動費用は小さい定数である。"}
+            out = []
+            for i in items_of(user):
+                bad = "一定値" in i["ja"] or i["ja"] not in valid_ja
+                out.append({
+                    "id": i["id"],
+                    "status": "mismatch" if bad else "ok",
+                    "severity": "major" if bad else "none",
+                    "issue": "wrong term" if "一定値" in i["ja"] else ("canary" if bad else ""),
+                })
+            return reply(out)
         return primary, verifier, seen
 
     def test_repair_round_clears_residual(self):
@@ -259,14 +270,18 @@ class AuditTest(unittest.TestCase):
     def test_verification_uses_two_shards(self):
         items = self.items()["items"]
         sizes = []
+        base = mock_llm()
 
         def ok(system, user):
             sizes.append(len(items_of(user)))
-            return reply([{"id": i["id"], "status": "ok", "severity": "none"} for i in items_of(user)])
+            return base(system, user)
 
         out = ap.run_cross_verification(items, {}, [i["id"] for i in items], ok)
         self.assertGreaterEqual(len(items), 6)
-        self.assertEqual((len(sizes), sum(sizes), out["missing"]), (2, len(items), []))
+        self.assertGreater(out["canary"]["planted"], 0)
+        self.assertEqual((len(sizes), sum(sizes), out["missing"]),
+                         (2, len(items) + out["canary"]["planted"], []))
+        self.assertEqual(len(out["checked_ids"]), len(items))
 
     def test_stamp_needs_mechanical_verify(self):
         (self.root / "sections/01-intro.txt").write_text("\n\n".join(EN[:-1]) + "\n", encoding="utf-8")
@@ -390,6 +405,447 @@ class AuditTest(unittest.TestCase):
         self.assertTrue(report["patches_withheld"])
         self.assertEqual(self.ja.read_text(encoding="utf-8"), before)
         self.assertFalse((self.root / "meta/audit.json").exists())
+
+    def test_lightweight_model_regex_and_vendor_router_prefix(self):
+        import llm_client
+        import platform_config
+
+        for light in ("gpt-6-luna", "gpt-5.6-luna", "claude-haiku-5-5", "gemini-3.8-flash",
+                      "gemini-2.5-flash-lite", "o4-mini", "gpt5mini", "gpt-5-nano",
+                      "gemini-helium", "mistral-small-latest"):
+            self.assertTrue(platform_config.is_lightweight_model(light), light)
+        for strong in ("gemini-4-neon-high", "gemini-4-carbon", "minimax-m3", "claude-sonnet-5-6",
+                       "claude-opus-5-6", "gpt-6.1-sol", "gpt-5.6-terra", "grok-4.7", None, ""):
+            self.assertFalse(platform_config.is_lightweight_model(strong), strong)
+
+        self.assertEqual(llm_client.vendor_of("openai", "anthropic/claude-haiku-5-5"), "anthropic")
+        self.assertEqual(llm_client.vendor_of("openai", "us.anthropic.claude-opus-5-6"), "anthropic")
+        self.assertEqual(llm_client.vendor_of("openai", "google/gemini-4-neon"), "google")
+        self.assertEqual(llm_client.vendor_of("claude", "claude-opus-5-6"), "anthropic")
+
+    def test_settings_models_validation_resolution_and_doctor(self):
+        import auto_glossary
+        import doctor
+        import platform_config
+
+        cfg_path = self.root / "settings.json"
+        cfg_data = {
+            "default_audit_mode": "cross",
+            "models": {
+                "auto_fill": "claude-sonnet-5-6",
+                "audit_math": {"llm": "claude", "model": "claude-opus-5-6"},
+                "auto_glossary": {"llm": "claude", "model": "claude-sonnet-5-6"},
+                "audit_primary": {"llm": "claude", "model": "claude-opus-5-6"},
+                "audit_verifier": {"llm": "gemini", "model": "gemini-4-neon-high"},
+            },
+        }
+        cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+        with mock.patch.dict("os.environ", {"PAPER_JA_CONFIG": str(cfg_path)}):
+            loaded = platform_config.load_user_settings(strict=True)
+            self.assertEqual(loaded["models"]["auto_fill"], {"llm": "claude", "model": "claude-sonnet-5-6"})
+            # Configured verifier stays pinned even when agy is currently unauthenticated (no silent degradation).
+            with mock.patch("audit_paper.detect_available_llms",
+                            return_value={"vendors": ["anthropic"], "backends": ["claude"],
+                                          "unauthenticated": [{"cli": "agy", "hint": "agy login"}]}):
+                plan = ap.resolve_audit_plan(None, None, None, None, settings=loaded)
+                self.assertEqual(
+                    plan,
+                    {"mode": "cross", "llm": "claude", "model": "claude-opus-5-6",
+                     "verifier_llm": "gemini", "verifier_model": "gemini-4-neon-high"},
+                )
+                # Explicit --mode single ignores cross audit_verifier without raising ValueError.
+                single_plan = ap.resolve_audit_plan(None, None, None, None, "single", settings=loaded)
+                self.assertEqual(single_plan["mode"], "single")
+                self.assertEqual(single_plan["verifier_llm"], "claude")
+                # Overriding --llm to a different backend drops settings' incompatible model name.
+                override_plan = ap.resolve_audit_plan("gemini", None, "claude", None, "cross", settings=loaded)
+                self.assertIsNone(override_plan["model"])
+                self.assertIsNone(override_plan["verifier_model"])
+
+            self.assertEqual(auto_glossary.resolve_glossary_llm(None, None, settings=loaded),
+                             ("claude", "claude-sonnet-5-6"))
+            self.assertEqual(auto_glossary.resolve_glossary_llm("gemini", None, settings=loaded),
+                             ("gemini", None))
+
+            llms = {"backends": ["claude"], "vendors": ["anthropic"], "default_mode": "single",
+                    "unauthenticated": [{"cli": "agy", "hint": "agy login"}]}
+            with mock.patch("doctor.platform_config.detect_available_llms", return_value=llms), \
+                    mock.patch("doctor.shutil.which", side_effect=lambda n: f"/bin/{n}" if n in ("claude", "agy") else None):
+                rep = doctor.collect()
+                self.assertTrue(rep["models"]["pinned"])
+                self.assertTrue(any("audit_verifier" in w and "not logged in" in w for w in rep["models"]["warnings"]))
+                table = doctor.format_table(rep)
+                self.assertIn("[WARN] Models", table)
+
+        # Invalid settings files (and missing PAPER_JA_CONFIG path) fail fast under strict=True and mark doctor [NG].
+        llms_stub = {"backends": ["claude"], "vendors": ["anthropic"], "default_mode": "single", "unauthenticated": []}
+        tex_stub = {"tools": {"lualatex": "/bin/lualatex"}, "missing_files": [], "optional_missing_files": [],
+                    "fix": None, "optional_fix": None, "ok": True}
+        tr_stub = {"api_key_set": True, "api_model": "plamo", "trial_ends": "2027-01-31",
+                   "llama_server": None, "gguf": None, "local_ok": False}
+        for bad_obj in (
+            "{broken json",
+            json.dumps({"models": {"audit_math": {"llm": "gemini", "model": "gemini-4-neon"}}}),
+            json.dumps({"models": {"audit_verifier": {"model": "claude-sonnet-5-6"}}}),
+            json.dumps({"models": {"unknown_stage": {"llm": "claude", "model": "claude-sonnet-5-6"}}}),
+            json.dumps({"models": {"audit_primary": {"llm": "claude", "api_key": "secret"}}}),
+        ):
+            cfg_path.write_text(bad_obj, encoding="utf-8")
+            with mock.patch.dict("os.environ", {"PAPER_JA_CONFIG": str(cfg_path)}), \
+                    mock.patch("doctor.platform_config.detect_available_llms", return_value=llms_stub), \
+                    mock.patch("doctor._tex_info", return_value=tex_stub), \
+                    mock.patch("doctor._translation_info", return_value=tr_stub):
+                with self.assertRaises(ValueError):
+                    platform_config.load_user_settings(strict=True)
+                rep_bad = doctor.collect()
+                self.assertFalse(rep_bad["ok"])
+                self.assertFalse(rep_bad["settings"]["ok"])
+
+        with mock.patch.dict("os.environ", {"PAPER_JA_CONFIG": str(self.root / "typo-missing.json")}), \
+                mock.patch("doctor.platform_config.detect_available_llms", return_value=llms_stub), \
+                mock.patch("doctor._tex_info", return_value=tex_stub), \
+                mock.patch("doctor._translation_info", return_value=tr_stub):
+            with self.assertRaisesRegex(ValueError, "non-existent file"):
+                platform_config.load_user_settings(strict=True)
+            self.assertFalse(doctor.collect()["ok"])
+
+        # Same-vendor audit_verifier in settings.json works for single/auto and warns/errors for cross (R2).
+        same_vendor_cfg = {
+            "models": {
+                "audit_primary": {"llm": "claude", "model": "claude-sonnet-5-6"},
+                "audit_verifier": {"llm": "claude", "model": "claude-opus-5-6"},
+            }
+        }
+        cfg_path.write_text(json.dumps(same_vendor_cfg), encoding="utf-8")
+        with mock.patch.dict("os.environ", {"PAPER_JA_CONFIG": str(cfg_path)}), \
+                mock.patch("audit_paper.detect_available_llms", return_value=llms_stub):
+            loaded_same = platform_config.load_user_settings(strict=True)
+            auto_p = ap.resolve_audit_plan(None, None, None, None, "auto", settings=loaded_same)
+            self.assertEqual(auto_p, {"mode": "single", "llm": "claude", "model": "claude-sonnet-5-6",
+                                      "verifier_llm": "claude", "verifier_model": "claude-opus-5-6"})
+            single_p = ap.resolve_audit_plan(None, None, None, None, "single", settings=loaded_same)
+            self.assertEqual(single_p["verifier_model"], "claude-opus-5-6")
+            with self.assertRaisesRegex(ValueError, "same vendor"):
+                ap.resolve_audit_plan(None, None, None, None, "cross", settings=loaded_same)
+
+    def test_lightweight_blocked_in_cross_preflight_stamp_and_paper_ir(self):
+        from test_audit_math import stamp_math
+
+        stamp_math(self.root)
+        with self.assertRaisesRegex(ValueError, "lightweight verifier model"):
+            ap.resolve_audit_plan("claude", "claude-opus-5-6", "codex", "gpt-6-luna", "cross")
+
+        # Preflight catches unconfigured default resolving to lightweight (e.g. codex -> gpt-6-luna) before shards run.
+        calls_seen = []
+
+        def preflight_luna(backend, system, user, model=None, timeout=600):
+            calls_seen.append((backend, user))
+            res = mock_llm()(system, user)
+            res["resolved_model"] = "claude-opus-5-6" if backend == "claude" else "gpt-6-luna"
+            return res
+
+        before_ja = self.ja.read_text(encoding="utf-8")
+        with mock.patch("audit_paper.detect_available_llms",
+                        return_value={"vendors": ["anthropic", "openai"], "backends": ["claude", "codex"]}), \
+                mock.patch("audit_paper.call_llm", side_effect=preflight_luna), \
+                mock.patch("sys.stderr"), mock.patch("sys.stdout"), mock.patch("audit_paper.configure_utf8_stdio"):
+            rc = ap.main([str(self.root), "--mode", "cross", "--stamp"])
+        self.assertEqual(rc, 1)
+        # Only the 2 empty preflight probes ran; zero paper shards executed and no stamp written.
+        self.assertEqual(calls_seen, [("claude", "Items:\n[]"), ("codex", "Items:\n[]")])
+        self.assertEqual(self.ja.read_text(encoding="utf-8"), before_ja)
+        self.assertFalse((self.root / "meta/audit.json").exists())
+
+        # Preflight error on verifier fails fast before primary runs or edits files.
+        def preflight_auth_fail(backend, system, user, model=None, timeout=600):
+            if backend == "gemini":
+                raise RuntimeError("agy CLI is not logged in")
+            res = mock_llm()(system, user)
+            res["resolved_model"] = "claude-opus-5-6"
+            return res
+
+        with mock.patch("audit_paper.detect_available_llms",
+                        return_value={"vendors": ["anthropic", "google"], "backends": ["claude", "agy"]}), \
+                mock.patch("audit_paper.call_llm", side_effect=preflight_auth_fail), \
+                mock.patch("sys.stderr"), mock.patch("sys.stdout"), mock.patch("audit_paper.configure_utf8_stdio"):
+            rc_fail = ap.main([str(self.root), "--llm", "claude", "--verifier-llm", "gemini", "--stamp"])
+        self.assertEqual(rc_fail, 1)
+        self.assertFalse((self.root / "meta/audit.json").exists())
+
+        # R1 + C1: CLI alias resolving to lightweight model (or None) fails fast in preflight despite non-lightweight alias.
+        def alias_to_luna(backend, system, user, model=None, timeout=600):
+            res = mock_llm()(system, user)
+            res["resolved_model"] = "claude-opus-5-6" if backend == "claude" else "gpt-6-luna"
+            return res
+
+        with mock.patch("audit_paper.detect_available_llms",
+                        return_value={"vendors": ["anthropic", "openai"], "backends": ["claude", "codex"]}), \
+                mock.patch("audit_paper.call_llm", side_effect=alias_to_luna), \
+                mock.patch("sys.stderr"), mock.patch("sys.stdout"), mock.patch("audit_paper.configure_utf8_stdio"):
+            rc_alias = ap.main([str(self.root), "--mode", "cross", "--llm", "claude", "--model", "opus",
+                                "--verifier-llm", "codex", "--verifier-model", "team-default", "--stamp"])
+        self.assertEqual(rc_alias, 1)
+        self.assertFalse((self.root / "meta/audit.json").exists())
+
+        def unknown_codex_model(backend, system, user, model=None, timeout=600):
+            res = mock_llm()(system, user)
+            res["resolved_model"] = "claude-opus-5-6" if backend == "claude" else None
+            return res
+
+        with mock.patch("audit_paper.detect_available_llms",
+                        return_value={"vendors": ["anthropic", "openai"], "backends": ["claude", "codex"]}), \
+                mock.patch("audit_paper.call_llm", side_effect=unknown_codex_model), \
+                mock.patch("sys.stderr"), mock.patch("sys.stdout"), mock.patch("audit_paper.configure_utf8_stdio"):
+            rc_unk = ap.main([str(self.root), "--mode", "cross", "--stamp"])
+        self.assertEqual(rc_unk, 1)
+
+        # C4: Human mark-audited with a name like "Luna Smith" is NOT misclassified as a lightweight LLM stamp.
+        import paper_ja
+
+        paper_ja.cmd_mark_audited(self.root, reviewer="Luna Smith", note="human review")
+        self.assertEqual(ap.load_paper_document(self.root).reader_trust, "high")
+
+        # Legacy meta/audit.json stamped with gpt-6-luna is downgraded to ai_checked by paper_ir and not protected.
+        doc = ap.load_paper_document(self.root)
+        legacy_stamp = {
+            "version": 2,
+            "reviewer": "claude:default + codex:gpt-6-luna",
+            "date": "2026-12-25",
+            "note": "audit_paper",
+            "trust_level": "high",
+            "hashes": ap.auditable_hashes(doc.input_hashes),
+        }
+        audit_path = self.root / "meta/audit.json"
+        audit_path.write_text(json.dumps(legacy_stamp), encoding="utf-8")
+        reloaded = ap.load_paper_document(self.root)
+        self.assertEqual((reloaded.reader_trust, reloaded.prose_trust), ("ai_checked", "ai_checked"))
+        res_overwrite = ap.write_stamp(self.root, False, ["claude:claude-sonnet-5-6"], llm="claude",
+                                       model="claude-sonnet-5-6", verifier_llm="same")
+        self.assertFalse(res_overwrite.get("kept_existing", False))
+
+    def test_verifier_canaries_and_resolved_model_recording(self):
+        # Blind rubber-stamp verifier fails verifier canaries and blocks passing/stamping.
+        def blind_verifier(system, user):
+            return reply([{"id": i["id"], "status": "ok", "severity": "none"} for i in items_of(user)])
+
+        rep_blind = ap.audit_paper(self.root, mock_llm(), blind_verifier, stamp=True,
+                                   identities={"llm": "claude", "model": "claude-opus-5-6",
+                                               "verifier_llm": "gemini", "verifier_model": "gemini-4-neon-high"})
+        self.assertEqual(rep_blind["metrics"]["verifier_canary_recall"], 0.0)
+        self.assertFalse(rep_blind["passed"])
+        self.assertIsNone(rep_blind["stamp"])
+        self.assertFalse((self.root / "meta/audit.json").exists())
+
+        # Flaky verifier missing 1 canary on first pass recovers on single retry and records resolved model IDs.
+        v_calls = 0
+
+        def resolving_llm(backend, system, user, model=None, timeout=600):
+            nonlocal v_calls
+            sent = items_of(user)
+            if backend == "gemini" and sent:
+                v_calls += 1
+                if v_calls == 1:
+                    # Miss any mutated item on the first verifier shard call only.
+                    res = reply([{"id": i["id"], "status": "ok", "severity": "none"} for i in sent])
+                    res["resolved_model"] = "gemini-4-neon-high"
+                    return res
+            res = mock_llm()(system, user)
+            res["resolved_model"] = "claude-opus-5-6" if backend == "claude" else "gemini-4-neon-high"
+            return res
+
+        with mock.patch("audit_paper.detect_available_llms",
+                        return_value={"vendors": ["anthropic", "google"], "backends": ["claude", "agy"]}), \
+                mock.patch("audit_paper.call_llm", side_effect=resolving_llm), \
+                mock.patch("sys.stderr"), mock.patch("sys.stdout"), mock.patch("audit_paper.configure_utf8_stdio"):
+            rc = ap.main([str(self.root), "--mode", "cross", "--llm", "claude", "--model", "opus",
+                          "--verifier-llm", "gemini", "--stamp"])
+        self.assertEqual(rc, 0)
+        saved_stamp = json.loads((self.root / "meta/audit.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved_stamp["trust_level"], "high")
+        # Concrete resolved_model ('claude-opus-5-6') wins over CLI alias ('opus').
+        self.assertEqual(saved_stamp["reviewer"], "claude:claude-opus-5-6 + gemini:gemini-4-neon-high")
+        self.assertEqual(saved_stamp["primary_model"], "claude-opus-5-6")
+        self.assertEqual(saved_stamp["verifier_model"], "gemini-4-neon-high")
+        self.assertEqual(saved_stamp["gate_version"], ap.STAMP_GATE_VERSION)
+
+        # C3: Sampled verification items carry context_en/context_ja even when changed_ids is empty.
+        items = self.items()["items"]
+        ok_map = {it["id"]: {"status": "ok", "severity": "none"} for it in items}
+        sel = ap.select_verification_items(items, ok_map, changed_ids=[], seed=42)
+        self.assertTrue(any("context_en" in it and "context_ja" in it for it in sel))
+
+    def test_llm_client_extracts_resolved_model_for_claude_and_codex(self):
+        import llm_client
+
+        claude_payload = {
+            "result": '{"results":[]}',
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+            "modelUsage": {
+                "claude-haiku-5-5": {"inputTokens": 40, "outputTokens": 12},
+                "claude-opus-5-6": {"inputTokens": 10, "outputTokens": 3},
+            },
+        }
+        with mock.patch("llm_client._run", return_value=json.dumps(claude_payload)):
+            c_out = llm_client.call_llm("claude", "sys", "usr", model=None)
+        self.assertEqual(c_out["resolved_model"], "claude-opus-5-6")
+
+        haiku_only = {"result": '{"results":[]}', "modelUsage": {"claude-haiku-5-5": {"inputTokens": 10, "outputTokens": 3}}}
+        with mock.patch("llm_client._run", return_value=json.dumps(haiku_only)):
+            h_out = llm_client.call_llm("claude", "sys", "usr", model=None)
+        self.assertEqual(h_out["resolved_model"], "claude-haiku-5-5")
+
+        codex_jsonl = '\n'.join([
+            json.dumps({"type": "session.configured", "model": "gpt-6.1-sol"}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 120, "output_tokens": 30}}),
+        ])
+
+        def fake_codex_run(cmd, stdin, timeout):
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).write_text('{"results":[]}', encoding="utf-8")
+            return codex_jsonl
+
+        with mock.patch("llm_client._run", side_effect=fake_codex_run):
+            x_out = llm_client.call_llm("codex", "sys", "usr", model=None)
+        self.assertEqual(x_out["resolved_model"], "gpt-6.1-sol")
+        self.assertEqual((x_out["input_tokens"], x_out["output_tokens"], x_out["tokens_estimated"]), (120, 30, False))
+
+    def test_emit_verify_and_apply_verify_end_to_end_via_paper_ja(self):
+        import paper_ja
+        from test_audit_math import stamp_math
+
+        stamp_math(self.root)
+        called_backends = []
+
+        def primary_only_llm(backend, system, user, model=None, timeout=600):
+            called_backends.append(backend)
+            res = mock_llm()(system, user)
+            res["resolved_model"] = "claude-opus-5-6"
+            return res
+
+        with mock.patch("audit_paper.detect_available_llms",
+                        return_value={"vendors": ["anthropic"], "backends": ["claude"],
+                                      "unauthenticated": [{"cli": "agy", "hint": "agy login"}]}), \
+                mock.patch("audit_paper.call_llm", side_effect=primary_only_llm), \
+                mock.patch("sys.stderr"), mock.patch("sys.stdout"), \
+                mock.patch("paper_ja.configure_utf8_stdio"), mock.patch("audit_paper.configure_utf8_stdio"):
+            rc_emit = paper_ja.main(["audit", str(self.root), "--emit-verify"])
+        self.assertEqual(rc_emit, 0)
+        self.assertEqual(set(called_backends), {"claude"})
+
+        pack_dir = self.root / "_scratch/audit-pack"
+        payload_path = pack_dir / "verify_payload.txt"
+        state_path = pack_dir / "verify_state.json"
+        self.assertTrue(payload_path.is_file())
+        self.assertTrue(state_path.is_file())
+        payload_text = payload_path.read_text(encoding="utf-8")
+        self.assertNotIn("source_id", payload_text)
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["primary_model"], "claude-opus-5-6")
+        self.assertFalse((self.root / "meta/audit.json").exists())
+
+        # Blind rubber-stamp verifier reply fails canary gate and preserves verify_state.json for retry.
+        blind_reply = pack_dir / "blind_reply.json"
+        blind_reply.write_text(
+            json.dumps({
+                "pack_id": state["pack_id"],
+                "results": [{"id": k, "status": "ok", "severity": "none"} for k in state["alias_to_real"]],
+            }),
+            encoding="utf-8",
+        )
+        with mock.patch("sys.stderr"), mock.patch("sys.stdout"), \
+                mock.patch("paper_ja.configure_utf8_stdio"), mock.patch("audit_paper.configure_utf8_stdio"):
+            rc_blind = paper_ja.main([
+                "audit", str(self.root), "--apply-verify", str(blind_reply),
+                "--verifier-llm", "gemini", "--verifier-model", "gemini-4-neon-high", "--stamp",
+            ])
+        self.assertEqual(rc_blind, 1)
+        self.assertTrue(state_path.is_file())
+        self.assertFalse((self.root / "meta/audit.json").exists())
+
+        # Lightweight or vendor-mismatched verifier model is rejected on --apply-verify.
+        for bad_vllm, bad_vmod in (("codex", "gpt-6-luna"), ("codex", "claude-opus-5-6"), ("gemini", "unknown")):
+            with mock.patch("sys.stderr"), mock.patch("sys.stdout"), \
+                    mock.patch("paper_ja.configure_utf8_stdio"), mock.patch("audit_paper.configure_utf8_stdio"):
+                with self.assertRaises(SystemExit) as ctx_bad:
+                    paper_ja.main([
+                        "audit", str(self.root), "--apply-verify", str(blind_reply),
+                        "--verifier-llm", bad_vllm, "--verifier-model", bad_vmod, "--stamp",
+                    ])
+            self.assertEqual(ctx_bad.exception.code, 2, (bad_vllm, bad_vmod))
+
+        def build_pack_reply(p_text: str, p_id: str) -> str:
+            parsed_mock = ap.parse_results(mock_llm()(ap.VERIFY_PROMPT, p_text)["text"])
+            return json.dumps({"pack_id": p_id, "results": list(parsed_mock.values())}, ensure_ascii=False)
+
+        # R1: Wrong pack_id (replaying an old reply) is rejected.
+        wrong_pack_reply = pack_dir / "wrong_pack.json"
+        wrong_pack_reply.write_text(build_pack_reply(payload_text, "000000dead00"), encoding="utf-8")
+        with mock.patch("sys.stderr"), mock.patch("sys.stdout"), \
+                mock.patch("paper_ja.configure_utf8_stdio"), mock.patch("audit_paper.configure_utf8_stdio"):
+            rc_wrong_pack = paper_ja.main([
+                "audit", str(self.root), "--apply-verify", str(wrong_pack_reply),
+                "--verifier-llm", "gemini", "--verifier-model", "gemini-4-neon-high", "--stamp",
+            ])
+        self.assertEqual(rc_wrong_pack, 1)
+
+        # File modification after --emit-verify invalidates verify_state.json hashes.
+        orig_ja = self.ja.read_text(encoding="utf-8")
+        self.ja.write_text(orig_ja.replace("定数", "一定"), encoding="utf-8")
+        good_reply = pack_dir / "good_reply.json"
+        good_reply.write_text(build_pack_reply(payload_text, state["pack_id"]), encoding="utf-8")
+        with mock.patch("sys.stderr"), mock.patch("sys.stdout"), \
+                mock.patch("paper_ja.configure_utf8_stdio"), mock.patch("audit_paper.configure_utf8_stdio"):
+            rc_stale = paper_ja.main([
+                "audit", str(self.root), "--apply-verify", str(good_reply),
+                "--verifier-llm", "gemini", "--verifier-model", "gemini-4-neon-high", "--stamp",
+            ])
+        self.assertEqual(rc_stale, 1)
+        self.ja.write_text(orig_ja, encoding="utf-8")
+
+        # R4: Passing --apply-verify WITHOUT --stamp preserves verify_state.json so --stamp can be run next.
+        with mock.patch("sys.stderr"), mock.patch("sys.stdout"), \
+                mock.patch("paper_ja.configure_utf8_stdio"), mock.patch("audit_paper.configure_utf8_stdio"):
+            rc_nostamp = paper_ja.main([
+                "audit", str(self.root), "--apply-verify", str(good_reply),
+                "--verifier-llm", "gemini", "--verifier-model", "gemini-4-neon-high",
+            ])
+        self.assertEqual(rc_nostamp, 0)
+        self.assertTrue(state_path.is_file())
+        self.assertFalse((self.root / "meta/audit.json").exists())
+
+        # Valid cross-vendor reply WITH --stamp writes high stamp (recording external_verifier) and cleans up pack.
+        with mock.patch("sys.stderr"), mock.patch("sys.stdout"), \
+                mock.patch("paper_ja.configure_utf8_stdio"), mock.patch("audit_paper.configure_utf8_stdio"):
+            rc_ok = paper_ja.main([
+                "audit", str(self.root), "--apply-verify", str(good_reply),
+                "--verifier-llm", "gemini", "--verifier-model", "gemini-4-neon-high", "--stamp",
+            ])
+        self.assertEqual(rc_ok, 0)
+        self.assertFalse(payload_path.is_file())
+        self.assertFalse(state_path.is_file())
+        stamp_data = json.loads((self.root / "meta/audit.json").read_text(encoding="utf-8"))
+        self.assertEqual(stamp_data["trust_level"], "high")
+        self.assertTrue(stamp_data["external_verifier"])
+        self.assertEqual(stamp_data["reviewer"], "claude:claude-opus-5-6 + gemini:gemini-4-neon-high")
+        self.assertEqual(ap.load_paper_document(self.root).reader_trust, "high")
+
+        # R5: parse_results rejects contradictory ok+critical and keeps the worse duplicate entry.
+        parsed_r5 = ap.parse_results(json.dumps({"results": [
+            {"id": "u001", "status": "ok", "severity": "critical", "issue": "contradiction"},
+            {"id": "u002", "status": "mismatch", "severity": "critical", "issue": "real bug"},
+            {"id": "u002", "status": "ok", "severity": "none", "issue": ""},
+            {"id": "u003", "status": "ok", "severity": "minor", "issue": "nuance"},
+        ]}))
+        self.assertNotIn("u001", parsed_r5)
+        self.assertEqual((parsed_r5["u002"]["status"], parsed_r5["u002"]["severity"]), ("mismatch", "critical"))
+        self.assertEqual((parsed_r5["u003"]["status"], parsed_r5["u003"]["severity"]), ("ok", "minor"))
+
+        # R3: Prior residual_blocking IDs are carried into the next --emit-verify selection.
+        (pack_dir / "audit_report_v2.json").write_text(json.dumps({
+            "passed": False,
+            "verification": {"residual_blocking": [{"id": "01-intro:4", "severity": "major", "issue": "fix me"}]},
+        }), encoding="utf-8")
+        self.assertIn("01-intro:4", ap._prior_unverified_ids(self.root))
 
 
 if __name__ == "__main__":

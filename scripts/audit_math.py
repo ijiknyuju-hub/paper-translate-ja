@@ -38,18 +38,33 @@ from math_extract_v2 import pdf_tag_hits, validate_draft_dir
 from paper_ir import (find_source_pdf, has_unconverted_tokens, is_reference_stem, is_tex_source, list_table_tsvs,
                       math_audit_hashes)
 
-DEFAULT_MODEL = "claude-opus-5-6"
-SINGLE_VENDOR_MODEL = "claude-sonnet-5-6"
-AUTO_FILL_DEFAULT_MODEL = "claude-sonnet-5-6"
+DEFAULT_MODEL = platform_config.AUDIT_MATH_DEFAULT_MODEL
+SINGLE_VENDOR_MODEL = platform_config.SINGLE_CLAUDE_MODEL
+AUTO_FILL_DEFAULT_MODEL = platform_config.AUTO_FILL_DEFAULT_MODEL
 MIN_CANARY_RECALL = 0.85
 
 
-def resolve_audit_math_model(model: str | None = None) -> str:
-    """Choose claude-sonnet-5-6 when <=1 LLM vendor is available, else claude-opus-5-6."""
+def resolve_auto_fill_model(model: str | None = None, *, settings: dict | None = None) -> str:
+    """Resolve auto-fill Vision model: CLI > settings.models.auto_fill > claude-sonnet-5-6."""
     if isinstance(model, str):
         cleaned = model.strip()
         if cleaned and cleaned.lower() != "auto":
             return cleaned
+    cfg = ((settings or {}).get("models") or {}).get("auto_fill") or {}
+    if cfg.get("model"):
+        return str(cfg["model"]).strip()
+    return AUTO_FILL_DEFAULT_MODEL
+
+
+def resolve_audit_math_model(model: str | None = None, *, settings: dict | None = None) -> str:
+    """Resolve audit-math Vision model: CLI > settings.models.audit_math > auto (Sonnet for <=1 vendor, else Opus)."""
+    if isinstance(model, str):
+        cleaned = model.strip()
+        if cleaned and cleaned.lower() != "auto":
+            return cleaned
+    cfg = ((settings or {}).get("models") or {}).get("audit_math") or {}
+    if cfg.get("model"):
+        return str(cfg["model"]).strip()
     llm_check = platform_config.detect_available_llms()
     if len(llm_check.get("vendors", [])) <= 1:
         return SINGLE_VENDOR_MODEL
@@ -167,6 +182,53 @@ def _context(text: str, start: int, end: int, latex: dict[str, str]) -> str:
     return f"{plain(text[:start])[-60:]}>>>{plain(text[start:end])}<<<{plain(text[end:])[:60]}"
 
 
+def build_pdf_tag_pages(doc) -> dict[str, list[int]]:
+    """Map every printed equation tag number to all 1-based PDF pages where it appears."""
+    by_num: dict[str, set[int]] = defaultdict(set)
+    for h in pdf_tag_hits(doc):
+        key = str(h["num"]).strip("()")
+        if key:
+            by_num[key].add(int(h["page"]) + 1)
+    return {k: sorted(v) for k, v in by_num.items()}
+
+
+def pick_equation_pages(
+    tag_pages: dict[str, list[int]],
+    num: str,
+    occ_page: int | None = None,
+) -> tuple[int | None, int | None, list[int]]:
+    """Pick `(primary_page, tail_page_for_ranges, extra_near_pages)` for equation `num`.
+
+    When the same tag number appears on multiple pages (e.g. an early prose citation at a column margin
+    and the real display equation later), pick the tag hit closest to `occ_page` (tie-breaking toward
+    the later page because `near()` probes preceding paragraphs first). If every tag hit is >3 pages
+    away from `occ_page`, fall back to `occ_page` and keep the tag hit as a retry `near` hint.
+    """
+    clean = str(num).strip("()")
+    head, sep, tail = clean.partition("-")
+    cands = tag_pages.get(clean) or tag_pages.get(head) or []
+    extra_near: list[int] = []
+    if cands and occ_page is not None:
+        best = min(cands, key=lambda p: (abs(p - occ_page), -p))
+        if abs(best - occ_page) <= 3:
+            page: int | None = best
+            extra_near = [p for p in cands if p != page and abs(p - occ_page) <= 3]
+        else:
+            page = occ_page
+            extra_near.append(best)
+    elif cands:
+        page = cands[0]
+    else:
+        page = occ_page
+
+    tail_page: int | None = None
+    if page is not None and sep and tail:
+        after = [p for p in tag_pages.get(tail, []) if p >= page]
+        if after and after[0] != page:
+            tail_page = after[0]
+    return page, tail_page, extra_near
+
+
 def collect_items(paper_dir: Path, doc) -> dict:
     """Items to check, each bound to a page; `unlocated` lists formulas with no page."""
     equations = _json_dict(paper_dir / "rebuild/equations.json", "equations")
@@ -229,20 +291,15 @@ def collect_items(paper_dir: Path, doc) -> dict:
         items.append({"kind": kind, "ref": ref, "latex": latex, "page": page, "context": context,
                       "flags": flags.get(f"{kind}:{ref}", []), **extra})
 
-    tags: dict[str, int] = {}
-    for h in pdf_tag_hits(doc):
-        tags.setdefault(str(h["num"]).strip("()"), h["page"] + 1)
-    last_page = None
+    tag_pages = build_pdf_tag_pages(doc)
     for num, latex in equations.items():
         occ = eq_uses.get(num, {})
-        head = num.split("-")[0]
-        page = tags.get(num) or tags.get(head) or occ.get("page")
+        page, tail_page, extra_near = pick_equation_pages(tag_pages, num, occ.get("page"))
         if page is None:
             unlocated.append(f"EQ:{num}")
             continue
-        last_page = page
-        add("EQ", num, latex, page, f"display equation numbered ({num}); {occ.get('context', '')}")
-        tail_page = tags.get(num.split("-")[-1])
+        extra = {"near_hint": extra_near} if extra_near else {}
+        add("EQ", num, latex, page, f"display equation numbered ({num}); {occ.get('context', '')}", **extra)
         if tail_page and tail_page != page:
             add("EQ", num, latex, tail_page, f"last row of the display numbered ({num})")
 
@@ -418,7 +475,8 @@ class Reader:
             if not pending:
                 break
             for it in (it for b in pending for it in b):
-                it["near"] = [p for p in (it["page"] - 1, it["page"] + 1) if 1 <= p <= len(self.doc)]
+                cand_near = [it["page"] - 1, it["page"] + 1, *it.get("near_hint", [])]
+                it["near"] = sorted({p for p in cand_near if 1 <= p <= len(self.doc) and p != it["page"]})
             self._render(pending)
         return replies
 
@@ -652,12 +710,14 @@ def _cache_key(pdf_sha256: str, model: str, it: dict) -> str:
 
 
 def audit_math(paper_dir: Path, model: str | None = None, vision=None, dry_run: bool = False,
-               workers: int = 3, compiler=None, use_cache: bool = True) -> dict:
+               workers: int = 3, compiler=None, use_cache: bool = True, *, settings: dict | None = None) -> dict:
     t0 = time.time()
     paper_dir = Path(paper_dir).resolve()
     if is_tex_source(paper_dir):
         return verify_tex_tags(paper_dir, dry_run)
-    model = resolve_audit_math_model(model)
+    model = resolve_audit_math_model(model, settings=settings)
+    if platform_config.is_lightweight_model(model):
+        raise ValueError(f"audit-math refuses lightweight model {model!r}; configure Sonnet or Opus")
     pdf = find_source_pdf(paper_dir)
     if pdf is None:
         raise RuntimeError("SOURCE.txt does not point to a readable local PDF")
@@ -844,8 +904,16 @@ def _clean_autofill_latex(raw: str) -> str:
     return tex.strip("$").strip()
 
 
-def auto_fill_draft(draft_dir: Path, *, model: str = AUTO_FILL_DEFAULT_MODEL, workers: int = 3, vision=None) -> dict:
+def auto_fill_draft(
+    draft_dir: Path,
+    *,
+    model: str | None = None,
+    workers: int = 3,
+    vision=None,
+    settings: dict | None = None,
+) -> dict:
     """One-pass Vision auto-drafting of unresolved math-map candidates and numbered equations."""
+    model = resolve_auto_fill_model(model, settings=settings)
     draft_dir = Path(draft_dir).resolve()
     validate_draft_dir(draft_dir)
     summary_path = draft_dir / "summary.v2.json"
@@ -927,11 +995,12 @@ def auto_fill_draft(draft_dir: Path, *, model: str = AUTO_FILL_DEFAULT_MODEL, wo
         })
 
     calls: list[dict] = []
+    call_errors: list[str] = []
     filled_inline = 0
     filled_equations = 0
 
     with fitz.open(pdf_path) as doc:
-        tags: dict[str, int] | None = None
+        tag_pages: dict[str, list[int]] | None = None
         for eq_num, eq_val in eq_map.items():
             if not _is_unresolved_draft_val(eq_val):
                 continue
@@ -945,11 +1014,9 @@ def auto_fill_draft(draft_dir: Path, *, model: str = AUTO_FILL_DEFAULT_MODEL, wo
                 ctx = f"{prev_txt} >>> ({eq_key}) {blk.get('text', '')} <<< {next_txt}".strip()
                 raw_hint = blk.get("text", "")
             else:
-                if tags is None:
-                    tags = {}
-                    for h in pdf_tag_hits(doc):
-                        tags.setdefault(str(h["num"]).strip("()"), h["page"] + 1)
-                page = tags.get(eq_key.strip("()"))
+                if tag_pages is None:
+                    tag_pages = build_pdf_tag_pages(doc)
+                page, _, _ = pick_equation_pages(tag_pages, eq_key, occ_page=None)
                 ctx = f"display equation numbered ({eq_key})"
                 raw_hint = ""
             if page is None or not (1 <= int(page) <= len(doc)):
@@ -988,15 +1055,17 @@ def auto_fill_draft(draft_dir: Path, *, model: str = AUTO_FILL_DEFAULT_MODEL, wo
                 content.append({"type": "text", "text": "Items:\n" + json.dumps(listing, ensure_ascii=False, indent=1)})
                 try:
                     text, usage = vision(model, AUTO_FILL_SYSTEM_PROMPT, content)
-                    return parse_reply(text), usage if isinstance(usage, dict) else None
-                except (RuntimeError, ValueError, subprocess.TimeoutExpired):
-                    return [], None
+                    return parse_reply(text), usage if isinstance(usage, dict) else None, None
+                except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                    return [], None, f"{type(exc).__name__}: {str(exc)[:200]}"
 
             replies: dict[str, dict] = {}
             with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-                for out, usage in ex.map(_run_batch, batches):
+                for out, usage, err in ex.map(_run_batch, batches):
                     if usage is not None:
                         calls.append(usage)
+                    if err is not None:
+                        call_errors.append(err)
                     replies.update({str(r["id"]): r for r in out})
 
             for it in work_items:
@@ -1041,7 +1110,7 @@ def auto_fill_draft(draft_dir: Path, *, model: str = AUTO_FILL_DEFAULT_MODEL, wo
     )
     remaining_equations = sum(_is_unresolved_draft_val(v) for v in eq_map.values())
     costs = [c["cost_usd"] for c in calls if c.get("cost_usd") is not None]
-    return {
+    out_summary = {
         "filled_inline": filled_inline,
         "remaining_inline": remaining_inline,
         "filled_equations": filled_equations,
@@ -1051,6 +1120,9 @@ def auto_fill_draft(draft_dir: Path, *, model: str = AUTO_FILL_DEFAULT_MODEL, wo
         "output_tokens": sum(c.get("output_tokens", 0) for c in calls),
         "cost_usd": round(sum(costs), 4) if costs else None,
     }
+    if call_errors:
+        out_summary["call_errors"] = call_errors
+    return out_summary
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1059,7 +1131,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--model",
         default=None,
-        help="Vision model (default: auto — claude-sonnet-5-6 with <=1 LLM vendor, claude-opus-5-6 with >=2)",
+        help="Vision model (default: settings.models.audit_math, else claude-sonnet-5-6 with <=1 vendor / claude-opus-5-6 with >=2)",
     )
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--dry-run", action="store_true", help="census and page mapping only; no model calls")
@@ -1069,7 +1141,15 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     if a.verify_tex_tags and not is_tex_source(a.paper_dir):
         ap.error("--verify-tex-tags only applies to TeX-derived papers")
-    report = audit_math(a.paper_dir, model=a.model, dry_run=a.dry_run, workers=a.workers, use_cache=not a.no_cache)
+    try:
+        settings = platform_config.load_user_settings(strict=True)
+        resolved_model = resolve_audit_math_model(a.model, settings=settings)
+        if not is_tex_source(a.paper_dir) and platform_config.is_lightweight_model(resolved_model):
+            raise ValueError(f"audit-math refuses lightweight model {resolved_model!r}; configure Sonnet or Opus")
+    except ValueError as exc:
+        ap.error(str(exc))
+    report = audit_math(a.paper_dir, model=resolved_model, dry_run=a.dry_run, workers=a.workers,
+                        use_cache=not a.no_cache, settings=settings)
     print(json.dumps({k: v for k, v in report.items() if k not in ("canaries", "source_erratum_suspects")},
                      ensure_ascii=False, indent=2))
     return 0 if report["passed"] or a.dry_run else 1

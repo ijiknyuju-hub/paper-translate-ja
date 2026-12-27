@@ -13,6 +13,7 @@ import json
 import math
 import random
 import re
+import secrets
 import sys
 import time
 from collections import Counter
@@ -25,7 +26,8 @@ from auto_glossary import load_glossary_data, term_matches  # noqa: E402
 from common import (atomic_write_text, configure_utf8_stdio, extract_cell_math_spans, sha256_text,  # noqa: E402
                     strip_cell_math_spans)
 from llm_client import VENDORS, call_llm, vendor_of  # noqa: E402
-from platform_config import detect_available_llms, load_user_settings, pick_default_llm  # noqa: E402
+from platform_config import (SINGLE_CLAUDE_MODEL, audit_stamp_uses_lightweight, detect_available_llms,  # noqa: E402
+                             is_lightweight_model, load_user_settings, pick_default_llm)
 from paper_ir import auditable_hashes, is_reference_stem, list_table_tsvs, load_paper_document  # noqa: E402
 
 PH_RE = re.compile(r"⟦(?:EQ|IM|TABLE|FIG):[^⟧]+⟧")
@@ -41,8 +43,10 @@ SPANNING_EQ_RISK_Q = (
 BLOCKING = ("critical", "major")
 MAX_LEGEND = 120
 CANARY_OFFSET = 500
-SINGLE_CLAUDE_MODEL = "claude-sonnet-5-6"  # one subscription: do not exhaust its 5-hour window
+VERIFIER_CANARY_OFFSET = 700
+STAMP_GATE_VERSION = 2
 CANARY_TYPES = ("if_to_iff", "polarity_flip", "instant_duration_flip", "pairing_or_negation")
+VERIFIER_CANARY_TYPES = ("if_to_iff", "polarity_flip", "pairing_or_negation")
 
 RISK_RULES = [
     (r"\b(respectively|corresponding(ly)?)\b", "Verify exact left-to-right pairing around 'respectively'."),
@@ -76,9 +80,11 @@ Return ONLY this JSON, with exactly one result per input id:
 
 
 REPAIR_PROMPT = """You fix remaining meaning errors in an English->Japanese academic translation. Do not use any tools.
-An independent checker rejected each item; its comment is in `verifier_issue`. Fix that error.
-Each patch must replace ONE WHOLE Japanese sentence with a consistent rewrite of that sentence (`old -> new`), so that
-no duplicated or contradicting clause is left behind. `old` is an exact substring of `ja` occurring exactly once.
+An independent checker flagged each item; its comment is in `verifier_issue`.
+Re-compare `en` and `ja` carefully: if `verifier_issue` identifies a genuine critical or major meaning error,
+replace ONE WHOLE Japanese sentence with a consistent rewrite of that sentence (`old -> new`), so that
+no duplicated or contradicting clause is left behind (`old` is an exact substring of `ja` occurring exactly once).
+If `ja` is already accurate and `verifier_issue` is a false alarm, return `status` "ok", `severity` "none", and `patches` [].
 Keep every ⟦...⟧ placeholder and $...$ math token unchanged.
 Return ONLY this JSON, with exactly one result per input id:
 {"results":[{"id":"...","status":"ok"|"mismatch","severity":"none"|"minor"|"major"|"critical","issue":"",
@@ -404,10 +410,11 @@ def score_canaries(manifest: list[dict], results: dict[str, dict]) -> dict:
 # ---------------------------------------------------------------- LLM adapters
 
 PRICES_PER_MTOK: dict[str, tuple[float, float]] = {}  # claude CLI reports cost itself; others stay None
+_SEV_RANK = {"none": 0, "minor": 1, "major": 2, "critical": 3}
 
 
 def parse_results(text: str) -> dict[str, dict]:
-    """Extract {id: result} from a model reply; invalid entries are dropped so they get retried."""
+    """Extract {id: result} from a model reply; invalid/contradictory entries are dropped so they get retried."""
     decoder = json.JSONDecoder()
     for m in re.finditer(r"\{", text):
         try:
@@ -415,17 +422,29 @@ def parse_results(text: str) -> dict[str, dict]:
         except ValueError:
             continue
         if isinstance(obj, dict) and isinstance(obj.get("results"), list):
-            out = {}
+            out: dict[str, dict] = {}
             for r in obj["results"]:
                 if not isinstance(r, dict) or r.get("status") not in ("ok", "mismatch"):
                     continue
                 sev = r.get("severity") or ("none" if r["status"] == "ok" else None)
-                if sev not in ("none", "minor") + BLOCKING or (r["status"] == "mismatch" and sev == "none"):
+                if sev not in ("none", "minor") + BLOCKING:
+                    continue
+                if r["status"] == "mismatch" and sev == "none":
+                    continue
+                if r["status"] == "ok" and sev in BLOCKING:
                     continue
                 patches = [p for p in (r.get("patches") or []) if isinstance(p, dict)
                            and isinstance(p.get("old"), str) and isinstance(p.get("new"), str)]
-                out[str(r.get("id"))] = {"id": str(r.get("id")), "status": r["status"], "severity": sev,
-                                         "issue": str(r.get("issue") or ""), "patches": patches}
+                rid = str(r.get("id"))
+                cand = {"id": rid, "status": r["status"], "severity": sev,
+                        "issue": str(r.get("issue") or ""), "patches": patches}
+                prev = out.get(rid)
+                if prev is not None:
+                    prev_score = (prev["status"] == "mismatch", _SEV_RANK[prev["severity"]])
+                    cand_score = (cand["status"] == "mismatch", _SEV_RANK[cand["severity"]])
+                    if cand_score < prev_score:
+                        continue
+                out[rid] = cand
             return out
     return {}
 
@@ -661,24 +680,86 @@ def select_verification_items(items, results, changed_ids, seed: int = 42) -> li
     long_ok = [it for it in items if it["id"] not in changed and results.get(it["id"], {}).get("status") == "ok"
                and english_word_count(it["en"]) >= 30]
     n = min(len(long_ok), max(3, min(10, math.ceil(len(long_ok) * 0.10))))
-    return selected + random.Random(seed).sample(long_ok, n)
+    sampled = [_with_context(it, by_id) for it in random.Random(seed).sample(long_ok, n)]
+    return selected + sampled
 
 
-def _verify_batch(selected: list[dict], llm, glossary: list) -> tuple[dict, dict]:
-    """Verify in two parallel shards once there are 6+ items (halves the wall time)."""
-    groups = make_shards(selected, 2) if len(selected) >= 6 else [selected]
-    with ThreadPoolExecutor(max_workers=2) as ex:
+def inject_verifier_canaries(
+    items: list[dict],
+    selected_ids: set[str],
+    by_id: dict[str, dict],
+    seed: int = 42,
+    count: int = 3,
+) -> tuple[list[dict], list[dict]]:
+    """Build blind verifier canaries from post-patch paragraphs, preferring items outside `selected_ids`."""
+    rng = random.Random(seed + 101)
+    paras = [it for it in items if it.get("kind", "para") == "para"]
+    outside = [it for it in paras if it["id"] not in selected_ids]
+    inside = [it for it in paras if it["id"] in selected_ids]
+    rng.shuffle(outside)
+    rng.shuffle(inside)
+    pool = outside + inside
+    used: set[str] = set()
+    canaries, manifest = [], []
+    order = sorted(
+        VERIFIER_CANARY_TYPES[:count],
+        key=lambda t: sum(bool(MUTATORS[t](i["en"], i["ja"])) for i in pool),
+    )
+    for kind in order:
+        for it in pool:
+            if it["id"] in used:
+                continue
+            res = MUTATORS[kind](it["en"], it["ja"])
+            if not res:
+                continue
+            used.add(it["id"])
+            ctx_it = _with_context(it, by_id)
+            cid = f"{it['stem']}:{it['index'] + VERIFIER_CANARY_OFFSET}"
+            canaries.append({**ctx_it, "id": cid, "ja": res[0], "source_id": it["id"]})
+            manifest.append({"id": cid, "source_id": it["id"], "mutation_type": kind, "planted_change": res[1]})
+            break
+    if not canaries:
+        for it in pool:
+            res = MUTATORS["instant_duration_flip"](it["en"], it["ja"])
+            if res:
+                ctx_it = _with_context(it, by_id)
+                cid = f"{it['stem']}:{it['index'] + VERIFIER_CANARY_OFFSET}"
+                canaries.append({**ctx_it, "id": cid, "ja": res[0], "source_id": it["id"]})
+                manifest.append({
+                    "id": cid,
+                    "source_id": it["id"],
+                    "mutation_type": "instant_duration_flip",
+                    "planted_change": res[1],
+                })
+                break
+    return canaries, manifest
+
+
+def _verify_groups(groups: list[list[dict]], llm, glossary: list) -> tuple[dict[str, dict], list[dict]]:
+    if not groups:
+        return {}, []
+    with ThreadPoolExecutor(max_workers=min(2, len(groups))) as ex:
         outputs = list(ex.map(lambda b: _audit_batch(b, VERIFY_PROMPT, glossary, llm), groups))
     results: dict[str, dict] = {}
     for res, _ in outputs:
         results.update(res)
-    stats = [st for _, st in outputs]
+    return results, [st for _, st in outputs]
+
+
+def _verify_batch(selected: list[dict], llm, glossary: list) -> tuple[dict, dict]:
+    """Verify in two parallel shards once there are 6+ items (or when a canary shares source_id)."""
+    present_ids = {it["id"] for it in selected}
+    has_source_overlap = len(selected) >= 2 and any(it.get("source_id") in present_ids for it in selected)
+    groups = make_shards(selected, 2) if (len(selected) >= 6 or has_source_overlap) else [selected]
+    results, stats = _verify_groups(groups, llm, glossary)
     return results, {
         "calls": [c for st in stats for c in st["calls"]],
         "errors": [e for st in stats for e in st["errors"]],
         "missing": [i for st in stats for i in st["missing"]],
-        "seconds": max(st["seconds"] for st in stats),  # shards run concurrently
+        "seconds": max((st["seconds"] for st in stats), default=0.0),  # shards run concurrently
         "shard_seconds": [st["seconds"] for st in stats],
+        "_groups": groups,
+        "_stats": stats,
     }
 
 
@@ -690,10 +771,65 @@ def _blocking(res: dict[str, dict]) -> list[dict]:
 def run_cross_verification(items, results, changed_ids, llm, glossary: list | None = None, seed: int = 42) -> dict:
     selected = select_verification_items(items, results, changed_ids, seed)
     if not selected:
+        empty_canary = {"canary_recall": None, "planted": 0, "detail": []}
         return {"ran": False, "reason": "nothing to verify", "checked_ids": [], "residual_blocking": [],
-                "missing": [], "calls": []}
-    res, stats = _verify_batch(selected, llm, glossary or [])
-    return {"ran": True, "checked_ids": [it["id"] for it in selected], "residual_blocking": _blocking(res), **stats}
+                "missing": [], "calls": [], "canary": empty_canary, "canary_recall": None}
+    glossary_list = glossary or []
+    by_id = {it["id"]: it for it in items}
+    v_canaries, v_manifest = inject_verifier_canaries(items, {it["id"] for it in selected}, by_id, seed=seed)
+    v_canary_ids = {m["id"] for m in v_manifest}
+    rng = random.Random(seed + 103)
+    batch = list(selected)
+    for c in v_canaries:
+        batch.insert(rng.randrange(len(batch) + 1), c)
+
+    raw_res, batch_info = _verify_batch(batch, llm, glossary_list)
+    groups = batch_info.pop("_groups")
+    group_stats = batch_info.pop("_stats")
+    v_canary = score_canaries(v_manifest, raw_res)
+    if v_canary["canary_recall"] is not None and v_canary["canary_recall"] < 1.0:
+        missed_cids = {d["id"] for d in v_canary["detail"] if not d["detected"]}
+        retry_indices = [idx for idx, grp in enumerate(groups) if any(it["id"] in missed_cids for it in grp)]
+        if retry_indices:
+            retried_res, retried_stats = _verify_groups([groups[idx] for idx in retry_indices], llm, glossary_list)
+            for pos, idx in enumerate(retry_indices):
+                for item_id in {it["id"] for it in groups[idx]}:
+                    prev_r = raw_res.get(item_id)
+                    new_r = retried_res.get(item_id)
+                    if (item_id not in v_canary_ids and prev_r and prev_r.get("status") == "mismatch"
+                            and prev_r.get("severity") in BLOCKING
+                            and (not new_r or new_r.get("status") == "ok")):
+                        continue
+                    raw_res.pop(item_id, None)
+                    if new_r is not None:
+                        raw_res[item_id] = new_r
+                prev_st, new_st = group_stats[idx], retried_stats[pos]
+                group_stats[idx] = {
+                    "items": new_st["items"],
+                    "calls": prev_st["calls"] + new_st["calls"],
+                    "errors": prev_st["errors"] + new_st["errors"],
+                    "missing": new_st["missing"],
+                    "seconds": round(prev_st["seconds"] + new_st["seconds"], 2),
+                    "canary_retried": True,
+                }
+            v_canary = score_canaries(v_manifest, raw_res)
+
+    real_res = {k: v for k, v in raw_res.items() if k not in v_canary_ids}
+    stats = {
+        "calls": [c for st in group_stats for c in st["calls"]],
+        "errors": [e for st in group_stats for e in st["errors"]],
+        "missing": [i for st in group_stats for i in st["missing"] if i not in v_canary_ids],
+        "seconds": max((st["seconds"] for st in group_stats), default=0.0),
+        "shard_seconds": [st["seconds"] for st in group_stats],
+    }
+    return {
+        "ran": True,
+        "checked_ids": [it["id"] for it in selected],
+        "residual_blocking": _blocking(real_res),
+        "canary": v_canary,
+        "canary_recall": v_canary["canary_recall"],
+        **stats,
+    }
 
 
 # ---------------------------------------------------------------- local repair
@@ -715,6 +851,8 @@ def run_repair_round(paper_dir: Path, items: list[dict], residual: list[dict], l
     if changed:
         rechecked, check = _verify_batch([_with_context(it, by_id) for it in items if it["id"] in changed],
                                          verifier, glossary)
+        check.pop("_groups", None)
+        check.pop("_stats", None)
     # An item stays residual unless it was changed AND the verifier answered for it without a blocking error.
     still = [r for r in residual if r["id"] not in changed or r["id"] not in rechecked]
     still += _blocking(rechecked)
@@ -728,29 +866,83 @@ def run_repair_round(paper_dir: Path, items: list[dict], residual: list[dict], l
 
 # ---------------------------------------------------------------- orchestration
 
-def write_stamp(paper_dir: Path, cross_ok: bool, reviewers: list[str], *, llm: str | None = None,
-                model: str | None = None, verifier_llm: str | None = None, verifier_model: str | None = None) -> dict:
-    """`high` only when a verifier from another vendor passed; anything else is stamped `ai_checked`."""
+def _reviewer_token_is_lightweight(reviewer_entry: str) -> bool:
+    part = reviewer_entry.strip()
+    if ":" not in part:
+        return False
+    return is_lightweight_model(part.split(":", 1)[1].strip())
+
+
+def write_stamp(
+    paper_dir: Path,
+    cross_ok: bool,
+    reviewers: list[str],
+    *,
+    llm: str | None = None,
+    model: str | None = None,
+    verifier_llm: str | None = None,
+    verifier_model: str | None = None,
+    require_resolved_models: bool = False,
+    observed_lightweight: bool = False,
+    external_verifier: bool = False,
+) -> dict:
+    """`high` only when a non-lightweight verifier from another vendor passed; anything else is stamped `ai_checked`."""
     primary_vendor = vendor_of(llm or "", model)
     verifier_vendor = ("none" if verifier_llm in ("none", "", None)
                        else (primary_vendor if verifier_llm == "same" else vendor_of(verifier_llm, verifier_model)))
-    high = bool(llm) and cross_ok and verifier_vendor != "none" and verifier_vendor != primary_vendor
+    lightweight_used = (
+        observed_lightweight
+        or is_lightweight_model(model)
+        or is_lightweight_model(verifier_model)
+        or any(_reviewer_token_is_lightweight(r) for r in reviewers)
+    )
+    models_known = (not require_resolved_models) or (
+        bool(model and model != "default") and bool(verifier_model and verifier_model != "default")
+    )
+    high = (
+        bool(llm)
+        and cross_ok
+        and verifier_vendor != "none"
+        and verifier_vendor != primary_vendor
+        and not lightweight_used
+        and models_known
+    )
     trust_level = "high" if high else "ai_checked"
     doc = load_paper_document(paper_dir)
     hashes = auditable_hashes(doc.input_hashes)
     # paper_ir promotes any matching `hashes` to reader_trust=high and ignores trust_level,
     # so a single-vendor stamp is stored under a key it does not read.
     key = "hashes" if trust_level == "high" else "ai_checked_hashes"
-    payload = {"version": 2, "reviewer": " + ".join(reviewers), "date": str(date.today()),
-               "note": "audit_paper", "trust_level": trust_level, key: hashes}
+    payload = {
+        "version": 2,
+        "gate_version": STAMP_GATE_VERSION,
+        "reviewer": " + ".join(reviewers),
+        "date": str(date.today()),
+        "note": "audit_paper",
+        "trust_level": trust_level,
+    }
+    if model and model != "default":
+        payload["primary_model"] = model
+    if verifier_model and verifier_model != "default":
+        payload["verifier_model"] = verifier_model
+    if external_verifier:
+        payload["external_verifier"] = True
+    payload[key] = hashes
     path = paper_dir / "meta/audit.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     if trust_level != "high" and path.is_file():
-        # Never demote a still-valid full stamp to a single-vendor one.
-        if json.loads(path.read_text(encoding="utf-8-sig")).get("hashes") == hashes:
+        # Never demote a still-valid full stamp to a single-vendor one (unless the old stamp used a lightweight model).
+        prev = json.loads(path.read_text(encoding="utf-8-sig"))
+        if prev.get("hashes") == hashes and not audit_stamp_uses_lightweight(prev):
             return {"file": str(path), "trust_level": "high", "stamped_files": 0, "kept_existing": True}
     atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-    return {"file": str(path), "trust_level": trust_level, "stamped_files": len(hashes)}
+    out = {"file": str(path), "trust_level": trust_level, "stamped_files": len(hashes)}
+    if cross_ok and not high:
+        if lightweight_used:
+            out["downgraded_reason"] = "lightweight model excluded from high trust"
+        elif not models_known:
+            out["downgraded_reason"] = "concrete model id unknown"
+    return out
 
 
 def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: int = 42, apply_minor: bool = False,
@@ -758,6 +950,12 @@ def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: i
                 max_repair_rounds: int = 1, identities: dict | None = None) -> dict:
     started = time.monotonic()
     paper_dir = Path(paper_dir).resolve()
+    if not dry_run:
+        pack_dir = paper_dir / "_scratch/audit-pack"
+        for stale_name in ("verify_state.json", "verify_payload.txt"):
+            stale_p = pack_dir / stale_name
+            if stale_p.is_file():
+                stale_p.unlink()
     collected = collect_audit_items(paper_dir)
     items = collected["items"]
     terms, _ = load_glossary_data(paper_dir / "rebuild/glossary.json")
@@ -811,12 +1009,19 @@ def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: i
                   and (k in rejected_ids or k not in changed_ids)]
     missing = [i for i in primary["missing"] if i not in canary_ids]
 
-    verification = {"ran": False, "reason": "no verifier", "residual_blocking": [], "missing": [], "calls": []}
+    verification = {"ran": False, "reason": "no verifier", "residual_blocking": [], "missing": [], "calls": [],
+                    "canary": {"canary_recall": None, "planted": 0, "detail": []}, "canary_recall": None}
     if verifier is not None:
         verification = run_cross_verification(items, results, patched["changed_ids"], verifier, glossary, seed)
 
+    v_planted = (verification.get("canary") or {}).get("planted", 0)
+    v_recall = verification.get("canary_recall")
+    verifier_canary_failed = bool(verification["ran"] and v_planted > 0 and v_recall != 1.0)
+    verifier_canary_passed = (not verification["ran"]) or (v_planted > 0 and v_recall == 1.0)
+
     repairs: list[dict] = []
-    while verifier is not None and verification["residual_blocking"] and len(repairs) < max_repair_rounds:
+    while (verifier is not None and not verifier_canary_failed
+           and verification["residual_blocking"] and len(repairs) < max_repair_rounds):
         rnd = run_repair_round(paper_dir, items, verification["residual_blocking"], llm, verifier, glossary, write_blocked)
         repairs.append({"round": len(repairs) + 1, **rnd})
         verification["residual_blocking"] = rnd["residual_blocking"]
@@ -824,12 +1029,15 @@ def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: i
         if not rnd["changed_ids"]:
             break
 
-    calls = [c for s in primary["shards"] for c in s["calls"]] + verification["calls"]
-    calls += [c for r in repairs for c in r["calls"]]
+    primary_calls = [c for s in primary["shards"] for c in s["calls"]]
+    verifier_calls = list(verification["calls"])
+    calls = primary_calls + verifier_calls + [c for r in repairs for c in r["calls"]]
     costs = [c["cost_usd"] for c in calls if c.get("cost_usd") is not None]
-    cross_ok = verification["ran"] and not verification["residual_blocking"] and not verification["missing"]
+    cross_ok = (verification["ran"] and verifier_canary_passed
+                and not verification["residual_blocking"] and not verification["missing"])
     passed = (not unresolved and not missing and not collected["mechanical_errors"]
-              and canary["canary_recall"] == 1.0 and not verification["residual_blocking"]
+              and canary["canary_recall"] == 1.0 and not verifier_canary_failed
+              and not verification["residual_blocking"]
               and not (verification["ran"] and verification["missing"]))
     report = {
         "paper_dir": str(paper_dir), "date": str(date.today()), "dry_run": dry_run, "passed": passed, "patches_withheld": write_blocked and not dry_run,
@@ -840,6 +1048,8 @@ def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: i
             "detected_mismatches": sum(r["status"] == "mismatch" for r in results.values()),
             "applied_patches": len(patched["applied"]), "rejected_patches": len(patched["rejected_patches"]),
             "canary_planted": canary["planted"], "canary_recall": canary["canary_recall"],
+            "verifier_canary_planted": v_planted if verification["ran"] else None,
+            "verifier_canary_recall": v_recall if verification["ran"] else None,
             "cross_residual_blocking": len(verification["residual_blocking"]) if verification["ran"] else None,
             "input_tokens": sum(c.get("input_tokens") or 0 for c in calls),
             "output_tokens": sum(c.get("output_tokens") or 0 for c in calls),
@@ -858,7 +1068,26 @@ def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: i
         except Exception as exc:
             mechanical = {"ok": False, "errors": [f"{type(exc).__name__}: {exc}"[:800]]}
         if mechanical["ok"]:
-            report["stamp"] = write_stamp(paper_dir, cross_ok, reviewers or ["llm"], **(identities or {}))
+            stamp_id = dict(identities or {})
+            obs_primary = next((c["resolved_model"] for c in primary_calls if c.get("resolved_model")), None)
+            obs_verifier = next((c["resolved_model"] for c in verifier_calls if c.get("resolved_model")), None)
+            any_call_lightweight = any(is_lightweight_model(c.get("resolved_model")) for c in calls)
+            if is_lightweight_model(stamp_id.get("model")) or is_lightweight_model(stamp_id.get("verifier_model")):
+                any_call_lightweight = True
+            # Concrete runtime resolved_model always wins over a CLI alias (e.g. 'opus' -> 'claude-opus-5-6').
+            if obs_primary:
+                stamp_id["model"] = obs_primary
+            if obs_verifier:
+                stamp_id["verifier_model"] = obs_verifier
+            stamp_id["observed_lightweight"] = any_call_lightweight
+            eff_reviewers = list(reviewers or ["llm"])
+            if stamp_id.get("llm") and stamp_id.get("model") and eff_reviewers:
+                if eff_reviewers[0].startswith(f"{stamp_id['llm']}:"):
+                    eff_reviewers[0] = f"{stamp_id['llm']}:{stamp_id['model']}"
+            if stamp_id.get("verifier_llm") and stamp_id.get("verifier_model") and len(eff_reviewers) >= 2:
+                if eff_reviewers[1].startswith(f"{stamp_id['verifier_llm']}:"):
+                    eff_reviewers[1] = f"{stamp_id['verifier_llm']}:{stamp_id['verifier_model']}"
+            report["stamp"] = write_stamp(paper_dir, cross_ok, eff_reviewers, **stamp_id)
         else:
             report["stamp"] = {"skipped": "mechanical verify failed", "errors": mechanical["errors"]}
     out = paper_dir / "_scratch/audit-pack/audit_report_v2.json"
@@ -868,25 +1097,67 @@ def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: i
     return report
 
 
-def resolve_audit_plan(llm: str | None, model: str | None, verifier_llm: str | None, verifier_model: str | None,
-                       mode: str = "auto") -> dict:
+def resolve_audit_plan(
+    llm: str | None,
+    model: str | None,
+    verifier_llm: str | None,
+    verifier_model: str | None,
+    mode: str = "auto",
+    *,
+    settings: dict | None = None,
+) -> dict:
     """Pick cross / single / none and the concrete primary and verifier (backend, model)."""
     if mode not in ("auto", "cross", "single"):
         raise ValueError(f"audit mode must be auto, cross or single: {mode!r}")
+    models_cfg = (settings or {}).get("models") or {}
+    p_cfg = models_cfg.get("audit_primary") or {}
+    v_cfg = models_cfg.get("audit_verifier") or {}
     found = detect_available_llms()
-    if llm in (None, "auto"):
-        llm = pick_default_llm(found)
+
+    if llm not in (None, "", "auto"):
+        if not model and p_cfg.get("llm") in (None, llm):
+            model = p_cfg.get("model")
+    else:
+        llm = p_cfg.get("llm") or pick_default_llm(found)
+        if not model and p_cfg.get("llm") in (None, llm):
+            model = p_cfg.get("model")
+
     primary_vendor = vendor_of(llm, model)
+    cli_verifier_explicit = verifier_llm is not None
+
+    if not cli_verifier_explicit and v_cfg.get("llm"):
+        cfg_v_llm = v_cfg["llm"]
+        cfg_v_model = verifier_model or v_cfg.get("model")
+        cfg_same_vendor = vendor_of(cfg_v_llm, cfg_v_model) == primary_vendor
+        if mode == "single":
+            if cfg_same_vendor:
+                verifier_llm, verifier_model = cfg_v_llm, cfg_v_model
+        elif mode == "cross":
+            if cfg_same_vendor:
+                raise ValueError(
+                    "settings models.audit_verifier is from the same vendor as audit_primary, "
+                    "which contradicts mode='cross'"
+                )
+            verifier_llm, verifier_model = cfg_v_llm, cfg_v_model
+        else:  # mode == "auto": honor configured verifier (cross if different vendor, single if same vendor)
+            verifier_llm, verifier_model = cfg_v_llm, cfg_v_model
+    elif verifier_llm not in (None, "none", "same") and not verifier_model and v_cfg.get("llm") == verifier_llm:
+        verifier_model = v_cfg.get("model")
+
     if verifier_llm == "same":
         if mode == "cross":
             raise ValueError("--verifier-llm same contradicts --mode cross")
         resolved = "single"
     elif verifier_llm not in (None, "none"):
         same = vendor_of(verifier_llm, verifier_model) == primary_vendor
-        if same != (mode == "single"):
-            raise ValueError("--verifier-llm must be from a different vendor than --llm"
-                             if same else "--mode single cannot use another vendor's --verifier-llm")
-        resolved = "single" if same else "cross"
+        if not cli_verifier_explicit and mode == "auto":
+            resolved = "single" if same else "cross"
+        else:
+            if same and mode != "single":
+                raise ValueError("--verifier-llm must be from a different vendor than --llm")
+            if not same and mode == "single":
+                raise ValueError("--mode single cannot use another vendor's --verifier-llm")
+            resolved = "single" if same else "cross"
     else:
         vendors = set(found["vendors"])
         logged_out = {u["cli"] for u in found.get("unauthenticated", [])}
@@ -898,7 +1169,8 @@ def resolve_audit_plan(llm: str | None, model: str | None, verifier_llm: str | N
     if verifier_llm == "none":
         return {"mode": "none", "llm": llm, "model": model, "verifier_llm": "none", "verifier_model": None}
     if resolved == "single":
-        verifier_llm, verifier_model = llm, verifier_model or model
+        verifier_llm = llm if verifier_llm in (None, "same") else verifier_llm
+        verifier_model = verifier_model or model
         if vendor_of(verifier_llm, verifier_model) != primary_vendor:
             raise ValueError("--mode single needs a verifier model from the same vendor")
     elif verifier_llm is None:
@@ -906,20 +1178,388 @@ def resolve_audit_plan(llm: str | None, model: str | None, verifier_llm: str | N
         have = set(found["backends"]) | ({"gemini"} if "agy" in found["backends"] else set())
         others = [b for b in order if VENDORS[b] != primary_vendor]
         verifier_llm = next((b for b in others if b in have), others[0])
+        if not verifier_model and v_cfg.get("llm") == verifier_llm:
+            verifier_model = v_cfg.get("model")
+    if resolved == "cross":
+        if vendor_of(verifier_llm, verifier_model) == primary_vendor:
+            raise ValueError("cross audit requires primary and verifier models from different vendors")
+        if is_lightweight_model(model):
+            raise ValueError(
+                f"cross audit refuses lightweight primary model {model!r}; "
+                "configure a standard/frontier model or pass --mode single"
+            )
+        if is_lightweight_model(verifier_model):
+            raise ValueError(
+                f"cross audit refuses lightweight verifier model {verifier_model!r}; "
+                "configure a standard/frontier model or pass --mode single"
+            )
     return {"mode": resolved, "llm": llm, "model": model, "verifier_llm": verifier_llm,
             "verifier_model": verifier_model}
+
+
+def _extract_pack_id(text: str) -> str | None:
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r"\{", text):
+        try:
+            obj, _ = decoder.raw_decode(text, m.start())
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("results"), list):
+            pid = obj.get("pack_id")
+            return str(pid).strip() if isinstance(pid, str) and pid.strip() else None
+    return None
+
+
+def _prior_unverified_ids(paper_dir: Path) -> list[str]:
+    """Collect IDs from any unfinished external verify state or prior residual_blocking findings (R3)."""
+    pack_dir = Path(paper_dir).resolve() / "_scratch/audit-pack"
+    carry: list[str] = []
+    state_p = pack_dir / "verify_state.json"
+    if state_p.is_file():
+        try:
+            st = json.loads(state_p.read_text(encoding="utf-8-sig"))
+            if isinstance(st, dict):
+                carry.extend(str(i) for i in (st.get("changed_ids") or []) if i)
+        except (OSError, ValueError):
+            pass
+    rep_p = pack_dir / "audit_report_v2.json"
+    if rep_p.is_file():
+        try:
+            rep = json.loads(rep_p.read_text(encoding="utf-8-sig"))
+            if isinstance(rep, dict) and not rep.get("passed"):
+                ver = rep.get("verification") or {}
+                for rb in ver.get("residual_blocking") or []:
+                    if isinstance(rb, dict) and rb.get("id"):
+                        carry.append(str(rb["id"]))
+        except (OSError, ValueError):
+            pass
+    return list(dict.fromkeys(carry))
+
+
+def emit_verification_pack(
+    paper_dir: Path,
+    report: dict,
+    *,
+    seed: int = 42,
+    primary_llm: str,
+    primary_model: str | None,
+    primary_lightweight: bool = False,
+    carry_ids: list[str] | None = None,
+) -> dict:
+    """Write a blind verification prompt (`verify_payload.txt`) and hash-bound state (`verify_state.json`)
+    so an external delegated subagent (e.g. T3 Code `delegate_task`) can run cross-vendor verification."""
+    paper_dir = Path(paper_dir).resolve()
+    if not report.get("passed"):
+        raise RuntimeError("cannot emit verify pack when primary audit did not pass")
+    collected = collect_audit_items(paper_dir)
+    if collected["mechanical_errors"]:
+        raise RuntimeError(f"cannot emit verify pack with mechanical errors: {collected['mechanical_errors']}")
+    items = collected["items"]
+    item_ids = {it["id"] for it in items}
+    terms, _ = load_glossary_data(paper_dir / "rebuild/glossary.json")
+    corpus = "\n".join(it["en"] for it in items)
+    glossary = [(t["en"], t["ja"]) for t in terms if t["ja"] and term_matches(t["en"], corpus)]
+
+    prev_results = {r["id"]: r for r in report.get("results", [])}
+    changed_ids = list(dict.fromkeys(
+        [a["id"] for a in report.get("applied", [])]
+        + [cid for cid in (carry_ids or []) if cid in item_ids]
+    ))
+    selected = select_verification_items(items, prev_results, changed_ids, seed=seed)
+    if not selected:
+        raise RuntimeError("cannot emit verify pack: no auditable items selected for verification")
+
+    by_id = {it["id"]: it for it in items}
+    v_canaries, v_manifest = inject_verifier_canaries(items, {it["id"] for it in selected}, by_id, seed=seed)
+    # Guarantee a single blind payload never contains both an original paragraph and its mutated canary copy (R6).
+    canary_sources = {c.get("source_id") for c in v_canaries}
+    changed_set = set(changed_ids)
+    if any(it["id"] in canary_sources for it in selected):
+        pruned_sel = [it for it in selected if it["id"] in changed_set or it["id"] not in canary_sources]
+        if pruned_sel:
+            selected = pruned_sel
+    sel_ids_now = {it["id"] for it in selected}
+    if any(c.get("source_id") in sel_ids_now for c in v_canaries):
+        non_overlapping = [c for c in v_canaries if c.get("source_id") not in sel_ids_now]
+        keep_cids = {c["id"] for c in non_overlapping}
+        v_canaries = non_overlapping
+        v_manifest = [m for m in v_manifest if m["id"] in keep_cids]
+    if not v_manifest:
+        raise RuntimeError(
+            "cannot emit single blind verify pack without overlapping source and canary paragraphs; "
+            "run direct 'audit' on very short documents"
+        )
+
+    pack_id = secrets.token_hex(6)
+    rng = random.Random(f"{seed}:{pack_id}")
+    batch = list(selected) + list(v_canaries)
+    rng.shuffle(batch)
+
+    alias_to_real = {f"u{idx:03d}": it["id"] for idx, it in enumerate(batch, 1)}
+    aliased = []
+    for idx, it in enumerate(batch, 1):
+        clean_it = {k: v for k, v in it.items() if k != "source_id"}
+        clean_it["id"] = f"u{idx:03d}"
+        aliased.append(clean_it)
+
+    external_prompt = VERIFY_PROMPT.replace(
+        '{"results":[',
+        f'{{"pack_id":"{pack_id}","results":[',
+    )
+    payload_text = external_prompt + "\n" + _payload(aliased, glossary)
+    hashes = auditable_hashes(load_paper_document(paper_dir).input_hashes)
+    pack_dir = paper_dir / "_scratch/audit-pack"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    payload_path = pack_dir / "verify_payload.txt"
+    state_path = pack_dir / "verify_state.json"
+    metrics = report.get("metrics") or {}
+    state = {
+        "version": 1,
+        "pack_id": pack_id,
+        "date": str(date.today()),
+        "primary_passed": bool(report.get("passed")),
+        "primary_canary_recall": metrics.get("canary_recall"),
+        "primary_unresolved": len(report.get("unresolved") or []),
+        "primary_missing": len(report.get("missing_ids") or []),
+        "primary_llm": primary_llm,
+        "primary_model": primary_model,
+        "primary_lightweight": primary_lightweight,
+        "selected_ids": [it["id"] for it in selected],
+        "changed_ids": changed_ids,
+        "manifest": v_manifest,
+        "alias_to_real": alias_to_real,
+        "hashes": hashes,
+    }
+    atomic_write_text(payload_path, payload_text)
+    atomic_write_text(state_path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    return {
+        "pack_id": pack_id,
+        "verify_payload": str(payload_path),
+        "verify_state": str(state_path),
+        "selected_items": len(selected),
+        "planted_canaries": len(v_manifest),
+        "total_items": len(aliased),
+    }
+
+
+def apply_verification_reply(
+    paper_dir: Path,
+    reply_file: Path,
+    *,
+    verifier_llm: str | None,
+    verifier_model: str | None,
+    mode: str = "auto",
+    stamp: bool = False,
+    dry_run: bool = False,
+    settings: dict | None = None,
+) -> dict:
+    """Score an external delegated verifier's JSON reply against `verify_state.json` and optionally stamp."""
+    if mode not in ("auto", "cross", "single"):
+        raise ValueError(f"audit mode must be auto, cross or single: {mode!r}")
+    paper_dir = Path(paper_dir).resolve()
+    reply_path = Path(reply_file).expanduser().resolve()
+    if not reply_path.is_file():
+        raise FileNotFoundError(f"verification reply file not found: {reply_path}")
+    pack_dir = paper_dir / "_scratch/audit-pack"
+    state_path = pack_dir / "verify_state.json"
+    payload_path = pack_dir / "verify_payload.txt"
+    if not state_path.is_file():
+        raise FileNotFoundError(f"verify_state.json not found in {pack_dir}; run 'audit --emit-verify' first")
+    state = json.loads(state_path.read_text(encoding="utf-8-sig"))
+
+    if (not state.get("primary_passed")
+            or state.get("primary_canary_recall") != 1.0
+            or state.get("primary_unresolved", 0) != 0
+            or state.get("primary_missing", 0) != 0):
+        raise RuntimeError("verify_state.json does not record a clean primary audit; re-run 'audit --emit-verify'")
+
+    current_hashes = auditable_hashes(load_paper_document(paper_dir).input_hashes)
+    if state.get("hashes") != current_hashes:
+        raise RuntimeError("paper files changed since --emit-verify; re-run 'audit --emit-verify'")
+
+    primary_llm = str(state.get("primary_llm") or "").strip()
+    primary_model = (str(state["primary_model"]).strip() if state.get("primary_model") else None)
+    primary_lightweight = bool(state.get("primary_lightweight")) or is_lightweight_model(primary_model)
+    primary_vendor = vendor_of(primary_llm, primary_model)
+
+    v_cfg = ((settings or {}).get("models") or {}).get("audit_verifier") or {}
+    if verifier_llm in (None, ""):
+        if mode == "single":
+            verifier_llm = primary_llm
+            verifier_model = verifier_model or (v_cfg.get("model") if v_cfg.get("llm") == primary_llm else primary_model)
+        else:
+            verifier_llm = v_cfg.get("llm")
+            if not verifier_model and v_cfg.get("llm"):
+                verifier_model = v_cfg.get("model")
+    elif verifier_llm == "same":
+        if mode == "cross":
+            raise ValueError("--verifier-llm same contradicts --mode cross")
+        verifier_llm = primary_llm
+        verifier_model = verifier_model or primary_model
+    elif not verifier_model and v_cfg.get("llm") == verifier_llm:
+        verifier_model = v_cfg.get("model")
+
+    if not verifier_llm or verifier_llm not in VENDORS:
+        raise ValueError(
+            "external verification requires --verifier-llm (e.g. gemini, claude, codex, openai, anthropic) "
+            "or settings.models.audit_verifier.llm"
+        )
+    if isinstance(verifier_model, str):
+        verifier_model = verifier_model.strip() or None
+        if verifier_model and verifier_model.lower() in ("auto", "default", "unknown", "none"):
+            verifier_model = None
+    if verifier_model and verifier_llm in ("claude", "gemini", "codex", "anthropic"):
+        if vendor_of(verifier_llm, verifier_model) != VENDORS[verifier_llm]:
+            raise ValueError(
+                f"--verifier-model {verifier_model!r} does not match --verifier-llm {verifier_llm!r}"
+            )
+
+    same_vendor = vendor_of(verifier_llm, verifier_model) == primary_vendor
+    if mode == "cross" and same_vendor:
+        raise ValueError(
+            f"--mode cross requires a verifier from a different vendor than primary ({primary_vendor})"
+        )
+    if mode == "single" and not same_vendor:
+        raise ValueError("--mode single cannot use another vendor's --verifier-llm")
+    resolved_mode = "single" if same_vendor else "cross"
+
+    if resolved_mode == "cross":
+        if not primary_model or primary_model == "default":
+            raise ValueError("cross verification requires a concrete primary model ID in verify_state.json")
+        if not verifier_model:
+            raise ValueError("cross verification requires an explicit concrete --verifier-model")
+        if primary_lightweight:
+            raise ValueError(f"cross verification refuses lightweight primary model {primary_model!r}")
+        if is_lightweight_model(verifier_model):
+            raise ValueError(f"cross verification refuses lightweight verifier model {verifier_model!r}")
+
+    reply_raw = reply_path.read_text(encoding="utf-8-sig")
+    expected_pack_id = state.get("pack_id")
+    reply_pack_id = _extract_pack_id(reply_raw)
+    if expected_pack_id and reply_pack_id != expected_pack_id:
+        raise RuntimeError(
+            f"reply pack_id {reply_pack_id!r} does not match current verify_state.json ({expected_pack_id!r}); "
+            "delegate the current verify_payload.txt instead of reusing an old reply"
+        )
+
+    collected = collect_audit_items(paper_dir)
+    parsed = parse_results(reply_raw)
+    alias_to_real: dict[str, str] = state.get("alias_to_real") or {}
+    mapped = {
+        real_id: {**parsed[alias], "id": real_id}
+        for alias, real_id in alias_to_real.items()
+        if alias in parsed
+    }
+    manifest = state.get("manifest") or []
+    v_canary = score_canaries(manifest, mapped)
+    canary_ids = {m["id"] for m in manifest}
+    real_res = {k: v for k, v in mapped.items() if k not in canary_ids}
+    selected_ids = state.get("selected_ids") or []
+    missing_real = [rid for rid in selected_ids if rid not in real_res]
+    missing_canaries = [m["id"] for m in manifest if m["id"] not in mapped]
+    residual_blocking = _blocking(real_res)
+
+    v_planted = v_canary["planted"]
+    v_recall = v_canary["canary_recall"]
+    verifier_canary_passed = v_planted > 0 and v_recall == 1.0 and not missing_canaries
+    cross_ok = verifier_canary_passed and not residual_blocking and not missing_real
+    passed = cross_ok and not collected["mechanical_errors"]
+
+    verification = {
+        "ran": True,
+        "external": True,
+        "verifier_llm": verifier_llm,
+        "verifier_model": verifier_model,
+        "checked_ids": selected_ids,
+        "residual_blocking": residual_blocking,
+        "missing": missing_real,
+        "missing_canaries": len(missing_canaries),
+        "canary": v_canary,
+        "canary_recall": v_recall,
+        "calls": [],
+        "errors": [],
+        "seconds": 0.0,
+    }
+
+    report_path = pack_dir / "audit_report_v2.json"
+    if report_path.is_file():
+        report = json.loads(report_path.read_text(encoding="utf-8-sig"))
+    else:
+        report = {
+            "paper_dir": str(paper_dir),
+            "metrics": {"total_items": len(collected["items"])},
+            "unresolved": [],
+            "missing_ids": [],
+        }
+    report.update(
+        date=str(date.today()),
+        dry_run=dry_run,
+        passed=passed,
+        mechanical_errors=collected["mechanical_errors"],
+        verification=verification,
+        stamp=None,
+    )
+    metrics = report.setdefault("metrics", {})
+    metrics["verifier_canary_planted"] = v_planted
+    metrics["verifier_canary_recall"] = v_recall
+    metrics["cross_residual_blocking"] = len(residual_blocking)
+
+    stamp_res = None
+    if stamp and passed and not dry_run:
+        from verify_v2 import verify_paper
+        try:
+            mechanical = verify_paper(paper_dir, strict=True)
+        except Exception as exc:
+            mechanical = {"ok": False, "errors": [f"{type(exc).__name__}: {exc}"[:800]]}
+        if mechanical["ok"]:
+            reviewers = [
+                f"{primary_llm}:{primary_model or 'default'}",
+                f"{verifier_llm}:{verifier_model or 'default'}",
+            ]
+            stamp_res = write_stamp(
+                paper_dir,
+                cross_ok=(resolved_mode == "cross" and cross_ok),
+                reviewers=reviewers,
+                llm=primary_llm,
+                model=primary_model,
+                verifier_llm=verifier_llm,
+                verifier_model=verifier_model,
+                require_resolved_models=(resolved_mode == "cross"),
+                observed_lightweight=primary_lightweight,
+                external_verifier=True,
+            )
+        else:
+            stamp_res = {"skipped": "mechanical verify failed", "errors": mechanical["errors"]}
+    report["stamp"] = stamp_res
+    if not dry_run:
+        atomic_write_text(report_path, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    report["report_file"] = str(report_path)
+
+    stamp_failed = bool(stamp_res and stamp_res.get("skipped"))
+    if stamp and passed and not dry_run and not stamp_failed:
+        for tmp_p in (payload_path, state_path):
+            if tmp_p.is_file():
+                tmp_p.unlink()
+    return report
+
+
+def _preflight_probe(backend: str, model: str | None, prompt: str, timeout: int) -> str | None:
+    """Fail-fast check before running multi-shard audits or editing files; returns resolved_model if reported."""
+    resp = call_llm(backend, prompt, "Items:\n[]", model, min(timeout, 90))
+    resolved = resp.get("resolved_model")
+    return resolved.strip() if isinstance(resolved, str) and resolved.strip() else model
 
 
 def main(argv: list[str] | None = None) -> int:
     backends = list(VENDORS)
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("paper_dir", type=Path)
-    ap.add_argument("--llm", choices=backends + ["auto"], help="default: claude if installed, else the first LLM found")
+    ap.add_argument("--llm", choices=backends + ["auto"], help="default: settings.models.audit_primary, else claude/first LLM")
     ap.add_argument("--model")
     ap.add_argument("--mode", choices=("auto", "cross", "single"), default=None,
                     help="default: settings default_audit_mode, else auto")
     ap.add_argument("--verifier-llm", choices=backends + ["none", "same"],
-                    help="default: another vendor (cross) or a separate session of --llm (single)")
+                    help="default: settings.models.audit_verifier, else another vendor (cross) or --llm (single)")
     ap.add_argument("--verifier-model")
     ap.add_argument("--shards", type=int, default=4)
     ap.add_argument("--seed", type=int, default=42)
@@ -927,16 +1567,125 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--apply-minor", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--stamp", action="store_true")
+    ap.add_argument("--emit-verify", action="store_true",
+                    help="run primary audit + patches, then emit a blind verification pack for delegated verification")
+    ap.add_argument("--apply-verify", type=Path, default=None, metavar="REPLY_JSON",
+                    help="score a delegated verifier's JSON reply against verify_state.json (combine with --stamp)")
     ap.add_argument("--max-repair-rounds", type=int, default=1,
                     help="local re-patch rounds for errors left after cross verification")
     configure_utf8_stdio()
     a = ap.parse_args(argv)
+    if a.emit_verify and a.apply_verify is not None:
+        ap.error("cannot combine --emit-verify and --apply-verify")
+    if a.emit_verify and a.dry_run:
+        ap.error("--emit-verify cannot be combined with --dry-run")
+    if a.emit_verify and a.stamp:
+        ap.error("cannot combine --emit-verify with --stamp; pass --stamp with --apply-verify after verification")
+    if a.emit_verify and a.mode == "single":
+        ap.error("--emit-verify prepares external verification; omit --mode single")
+
     try:
-        plan = resolve_audit_plan(a.llm, a.model, a.verifier_llm, a.verifier_model,
-                                  a.mode or load_user_settings().get("default_audit_mode") or "auto")
+        settings = load_user_settings(strict=True)
+    except ValueError as exc:
+        ap.error(str(exc))
+
+    if a.apply_verify is not None:
+        try:
+            eff_mode = a.mode or "auto"
+            report = apply_verification_reply(
+                a.paper_dir,
+                a.apply_verify,
+                verifier_llm=a.verifier_llm,
+                verifier_model=a.verifier_model,
+                mode=eff_mode,
+                stamp=a.stamp,
+                dry_run=a.dry_run,
+                settings=settings,
+            )
+        except ValueError as exc:
+            ap.error(str(exc))
+        except (FileNotFoundError, RuntimeError) as exc:
+            print(f"[audit] apply-verify error: {exc}", file=sys.stderr)
+            return 1
+        ver = report["verification"]
+        print(json.dumps({
+            "passed": report["passed"],
+            "verifier_canary_planted": report["metrics"].get("verifier_canary_planted"),
+            "verifier_canary_recall": report["metrics"].get("verifier_canary_recall"),
+            "cross_residual_blocking": len(ver["residual_blocking"]),
+            "residual_blocking": ver["residual_blocking"],
+            "missing": len(ver["missing"]) + ver.get("missing_canaries", 0),
+            "mechanical_errors": len(report["mechanical_errors"]),
+            "stamp": report["stamp"],
+            "report": report["report_file"],
+        }, ensure_ascii=False, indent=2))
+        stamp_failed = bool(report["stamp"] and report["stamp"].get("skipped"))
+        return 0 if report["passed"] and not stamp_failed else 1
+
+    try:
+        if a.emit_verify:
+            p_cfg = ((settings.get("models") or {}).get("audit_primary")) or {}
+            found = detect_available_llms()
+            if a.llm not in (None, "", "auto"):
+                p_llm = a.llm
+                p_model = a.model or (p_cfg.get("model") if p_cfg.get("llm") in (None, p_llm) else None)
+            else:
+                p_llm = p_cfg.get("llm") or pick_default_llm(found)
+                p_model = a.model or (p_cfg.get("model") if p_cfg.get("llm") in (None, p_llm) else None)
+            if is_lightweight_model(p_model):
+                raise ValueError(f"--emit-verify refuses lightweight primary model {p_model!r}")
+            plan = {"mode": "emit_verify", "llm": p_llm, "model": p_model,
+                    "verifier_llm": "none", "verifier_model": None}
+        else:
+            plan = resolve_audit_plan(
+                a.llm,
+                a.model,
+                a.verifier_llm,
+                a.verifier_model,
+                a.mode or settings.get("default_audit_mode") or "auto",
+                settings=settings,
+            )
     except ValueError as exc:
         ap.error(str(exc))
     llm, model, vb, vmodel = (plan[k] for k in ("llm", "model", "verifier_llm", "verifier_model"))
+
+    # Fail-fast preflight probe before running full shards or patching files on disk.
+    try:
+        resolved_primary = _preflight_probe(llm, model, PRIMARY_PROMPT, a.timeout)
+        resolved_verifier = None
+        if vb != "none":
+            if (vb, vmodel) == (llm, model):
+                resolved_verifier = resolved_primary
+            else:
+                resolved_verifier = _preflight_probe(vb, vmodel, VERIFY_PROMPT, a.timeout)
+    except Exception as exc:
+        print(f"[audit] preflight failed before editing files: {exc}", file=sys.stderr)
+        return 1
+
+    # Prefer concrete resolved model ID returned by the backend over a CLI alias or None.
+    eff_model = resolved_primary or model
+    eff_vmodel = resolved_verifier or vmodel
+    if plan["mode"] in ("cross", "emit_verify"):
+        roles_to_check = (("primary", model, eff_model),) if plan["mode"] == "emit_verify" else (
+            ("primary", model, eff_model), ("verifier", vmodel, eff_vmodel)
+        )
+        for role_name, req_m, res_m in roles_to_check:
+            if not res_m or res_m == "default":
+                print(
+                    f"[audit] error: {plan['mode']} could not determine concrete {role_name} model ID; "
+                    f"pass --{'verifier-' if role_name == 'verifier' else ''}model explicitly or set models in "
+                    "~/.config/paper-ja/settings.json",
+                    file=sys.stderr,
+                )
+                return 1
+            if is_lightweight_model(req_m) or is_lightweight_model(res_m):
+                shown = res_m if is_lightweight_model(res_m) else req_m
+                print(
+                    f"[audit] error: {plan['mode']} refuses lightweight {role_name} model {shown!r}; "
+                    "configure a standard/frontier model in ~/.config/paper-ja/settings.json or pass --mode single",
+                    file=sys.stderr,
+                )
+                return 1
 
     def adapter(backend, model_name):
         return lambda system, user: call_llm(backend, system, user, model_name, a.timeout)
@@ -944,20 +1693,57 @@ def main(argv: list[str] | None = None) -> int:
     def label(backend, model_name):
         return f"{backend}:{model_name or 'default'} ({vendor_of(backend, model_name)})"
 
-    reviewers = [f"{llm}:{model or 'default'}"]
+    reviewers = [f"{llm}:{eff_model or 'default'}"]
     verifier = None
     if vb != "none":
         verifier = adapter(vb, vmodel)  # every call is a fresh session, also in single mode
-        reviewers.append(f"{vb}:{vmodel or 'default'}")
-    print(f"[audit] mode={plan['mode']} primary={label(llm, model)} "
-          f"verifier={'none' if verifier is None else label(vb, vmodel)}", file=sys.stderr)
-    identities = {k: plan[k] for k in ("llm", "model", "verifier_llm", "verifier_model")}
+        reviewers.append(f"{vb}:{eff_vmodel or 'default'}")
+    print(f"[audit] mode={plan['mode']} primary={label(llm, eff_model)} "
+          f"verifier={'none' if verifier is None else label(vb, eff_vmodel)}", file=sys.stderr)
+    identities = {
+        "llm": llm,
+        "model": eff_model,
+        "verifier_llm": vb,
+        "verifier_model": eff_vmodel,
+        "require_resolved_models": plan["mode"] == "cross",
+    }
+    carry_ids = _prior_unverified_ids(a.paper_dir) if a.emit_verify else []
     report = audit_paper(a.paper_dir, adapter(llm, model), verifier, shards=a.shards, seed=a.seed,
                          apply_minor=a.apply_minor, dry_run=a.dry_run, stamp=a.stamp, reviewers=reviewers,
                          max_repair_rounds=a.max_repair_rounds, identities=identities)
-    print(json.dumps({"passed": report["passed"], **report["metrics"], "unresolved": len(report["unresolved"]),
-                      "missing": len(report["missing_ids"]), "mechanical_errors": len(report["mechanical_errors"]),
-                      "stamp": report["stamp"], "report": report["report_file"]}, ensure_ascii=False, indent=2))
+    pack_info = None
+    if a.emit_verify:
+        if not report["passed"]:
+            print(json.dumps({"passed": False, **report["metrics"], "unresolved": len(report["unresolved"]),
+                              "missing": len(report["missing_ids"]),
+                              "mechanical_errors": len(report["mechanical_errors"]),
+                              "report": report["report_file"]}, ensure_ascii=False, indent=2))
+            return 1
+        shard_calls = [c for s in report.get("shards", []) for c in s.get("calls", [])]
+        obs_primary = next((c["resolved_model"] for c in shard_calls if c.get("resolved_model")), None) or eff_model
+        any_light = any(is_lightweight_model(c.get("resolved_model")) for c in shard_calls) or is_lightweight_model(obs_primary)
+        if any_light:
+            print(f"[audit] error: primary shard resolved to lightweight model ({obs_primary!r})", file=sys.stderr)
+            return 1
+        try:
+            pack_info = emit_verification_pack(
+                a.paper_dir,
+                report,
+                seed=a.seed,
+                primary_llm=llm,
+                primary_model=obs_primary,
+                primary_lightweight=any_light,
+                carry_ids=carry_ids,
+            )
+        except RuntimeError as exc:
+            print(f"[audit] emit-verify error: {exc}", file=sys.stderr)
+            return 1
+    out_json = {"passed": report["passed"], **report["metrics"], "unresolved": len(report["unresolved"]),
+                "missing": len(report["missing_ids"]), "mechanical_errors": len(report["mechanical_errors"]),
+                "stamp": report["stamp"], "report": report["report_file"]}
+    if pack_info is not None:
+        out_json["verify_pack"] = pack_info
+    print(json.dumps(out_json, ensure_ascii=False, indent=2))
     stamp_failed = bool(report["stamp"] and report["stamp"].get("skipped"))
     return 0 if report["passed"] and not stamp_failed else 1
 

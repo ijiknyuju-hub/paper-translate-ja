@@ -86,8 +86,11 @@ class AuditMathTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.paper = make_paper(Path(self.tmp.name)).resolve()
+        self._env = mock.patch.dict("os.environ", {"PAPER_JA_CONFIG": "none"})
+        self._env.start()
 
     def tearDown(self):
+        self._env.stop()
         self.tmp.cleanup()
 
     def test_seven_canary_types(self):
@@ -379,6 +382,89 @@ class AuditMathTest(unittest.TestCase):
             rc = paper_ja.main(["audit-math", str(self.paper), "--no-cache"])
         self.assertEqual(rc, 0)
         self.assertFalse(am_mock.call_args.kwargs["use_cache"])
+
+    def test_duplicate_equation_tag_disambiguation_and_range_tail(self):
+        # Regression test for wang2024 EQ:45: tag (45) cited near right edge on page 1 AND printed as display on page 5;
+        # also tests page-break equation (2) at top of page 3 with preceding prose on page 2, and range (10-12).
+        pdir = Path(self.tmp.name) / "dup_tags"
+        for d in ("sections", "ja/parts", "rebuild", "meta"):
+            (pdir / d).mkdir(parents=True)
+        pdf = pdir / "dup.pdf"
+        page_leads = [
+            "Page one introduces the overview and cites earlier system equations in passing.",
+            "Page two ends right before a page-break display formula appears at the top of the next page.",
+            "Page three continues after the display formula with uniqueness analysis of the equilibrium.",
+            "Page four starts a multi-line range of display equations continuing onto page five.",
+            "Page five in Appendix B defines the transition arrival rates for the tandem queue system.",
+        ]
+        with fitz.open() as doc:
+            for idx, lead in enumerate(page_leads, 1):
+                pg = doc.new_page(width=595, height=842)
+                pg.insert_text((60, 120), lead)
+                pg.insert_text((60, 160), f" Additional body text establishing right column margin on page {idx} here.")
+            doc.save(pdf)
+        (pdir / "SOURCE.txt").write_text(f"{pdf}\n", encoding="utf-8")
+        sec_paras = [
+            page_leads[0],
+            page_leads[1],
+            "⟦EQ:2⟧",
+            page_leads[2],
+            page_leads[3],
+            "⟦EQ:10-12⟧",
+            page_leads[4],
+            "⟦EQ:45⟧",
+        ]
+        (pdir / "sections/01-body.txt").write_text("\n\n".join(sec_paras) + "\n", encoding="utf-8")
+        (pdir / "rebuild/inline-math.json").write_text(json.dumps({"inline": {}}), encoding="utf-8")
+        (pdir / "rebuild/equations.json").write_text(
+            json.dumps({"equations": {"2": "a=b", "10-12": "c=d", "45": "x=y"}}), encoding="utf-8"
+        )
+
+        fake_hits = [
+            {"num": "45", "page": 0, "bbox": (490, 200, 505, 210)},  # bogus early margin hit on p.1
+            {"num": "2", "page": 2, "bbox": (490, 100, 505, 110)},   # true display tag at top of p.3 (occ_page=2)
+            {"num": "10", "page": 3, "bbox": (490, 500, 505, 510)},  # start of range 10-12 on p.4
+            {"num": "12", "page": 0, "bbox": (490, 220, 505, 230)},  # bogus early (12) on p.1
+            {"num": "12", "page": 4, "bbox": (490, 110, 505, 120)},  # true end of range 10-12 on p.5
+            {"num": "45", "page": 4, "bbox": (490, 440, 505, 450)},  # true display tag (45) on p.5
+        ]
+        with fitz.open(pdf) as doc, mock.patch("audit_math.pdf_tag_hits", return_value=fake_hits):
+            collected = am.collect_items(pdir, doc)
+
+        eq_items = [(it["ref"], it["page"]) for it in collected["items"] if it["kind"] == "EQ"]
+        self.assertEqual(collected["unlocated"], [])
+        # EQ:2 picks p.3 (does not regress to occ_page=2); EQ:10-12 picks p.4 + tail p.5; EQ:45 picks p.5 (single item!).
+        self.assertEqual(eq_items, [("2", 3), ("10-12", 4), ("10-12", 5), ("45", 5)])
+
+    def test_math_settings_lightweight_rejection_and_autofill_error_exit(self):
+        settings = {
+            "models": {
+                "auto_fill": {"llm": "claude", "model": "claude-opus-5-6"},
+                "audit_math": {"llm": "claude", "model": "claude-sonnet-5-6"},
+            }
+        }
+        self.assertEqual(am.resolve_auto_fill_model(None, settings=settings), "claude-opus-5-6")
+        self.assertEqual(am.resolve_auto_fill_model("claude-sonnet-5-6", settings=settings), "claude-sonnet-5-6")
+        self.assertEqual(am.resolve_audit_math_model(None, settings=settings), "claude-sonnet-5-6")
+        self.assertEqual(am.resolve_audit_math_model("claude-opus-5-6", settings=settings), "claude-opus-5-6")
+
+        with self.assertRaisesRegex(ValueError, "lightweight model"):
+            am.audit_math(self.paper, model="claude-haiku-5-5", dry_run=True)
+
+        # C5: A math_audit.json stamped with a lightweight model is rejected by math_stamp_valid.
+        stamp_math(self.paper)
+        self.assertTrue(math_stamp_valid(self.paper))
+        m_path = self.paper / "meta/math_audit.json"
+        m_data = json.loads(m_path.read_text(encoding="utf-8"))
+        m_data["model"] = "claude-haiku-5-5"
+        m_path.write_text(json.dumps(m_data), encoding="utf-8")
+        self.assertFalse(math_stamp_valid(self.paper))
+
+        # auto-fill CLI exits 1 when vision batch errors occur.
+        with mock.patch("audit_math.auto_fill_draft", return_value={"calls": 0, "call_errors": ["RuntimeError: boom"]}), \
+                mock.patch("paper_ja.configure_utf8_stdio"), mock.patch("sys.stdout"):
+            rc_err = paper_ja.main(["auto-fill", str(self.paper)])
+        self.assertEqual(rc_err, 1)
 
 
 if __name__ == "__main__":

@@ -210,33 +210,181 @@ def resolve_vault_papers_dir() -> Path:
 
 # ---------------------------------------------------------------- user settings and available LLMs
 
-SETTING_KEYS = ("api_model", "vault_dir", "default_audit_mode")
+SETTING_KEYS = ("api_model", "vault_dir", "default_audit_mode", "models")
+MODEL_STAGES = ("auto_fill", "audit_math", "auto_glossary", "audit_primary", "audit_verifier")
+VISION_CLAUDE_STAGES = ("auto_fill", "audit_math")
+KNOWN_LLM_BACKENDS = ("claude", "gemini", "openai", "anthropic", "codex")
+VALID_AUDIT_MODES = ("auto", "cross", "single")
+AUTO_FILL_DEFAULT_MODEL = "claude-sonnet-5-6"
+AUDIT_MATH_DEFAULT_MODEL = "claude-opus-5-6"
+SINGLE_CLAUDE_MODEL = "claude-sonnet-5-6"
+DEFAULT_GEMINI_AUDIT_MODEL = "gemini-4-neon-high"
+LIGHTWEIGHT_MODEL_RE = re.compile(
+    r"(?<![a-z])(?:luna|haiku|flash|lite|mini|nano|helium|small)(?![a-z])",
+    re.I,
+)
 
 
-def load_user_settings() -> dict:
-    """Non-secret settings only; anything that looks like a credential is ignored."""
+def is_lightweight_model(model: str | None) -> bool:
+    """True for lightweight/fast model tiers regardless of generation number (does not match 'gemini' or 'minimax')."""
+    return bool(model and LIGHTWEIGHT_MODEL_RE.search(str(model)))
+
+
+def resolve_settings_path(*, strict: bool = False) -> tuple[Path | None, list[Path]]:
     override = os.environ.get("PAPER_JA_CONFIG", "").strip()
+    if override.lower() == "none":
+        return None, []
     if override:
-        paths = [Path(override).expanduser()]
-    else:
-        paths = [Path.home() / ".config/paper-ja/settings.json"]
-        appdata = os.environ.get("APPDATA", "").strip()
-        if appdata:
-            paths.append(Path(appdata) / "paper-ja/settings.json")
-    path = next((p for p in paths if p.is_file()), None)
+        target = Path(override).expanduser()
+        if strict and not target.is_file():
+            raise ValueError(f"PAPER_JA_CONFIG points to a non-existent file: {target}")
+        return (target if target.is_file() else None), [target]
+    paths = [Path.home() / ".config/paper-ja/settings.json"]
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        paths.append(Path(appdata) / "paper-ja/settings.json")
+    return next((p for p in paths if p.is_file()), None), paths
+
+
+def validate_models_config(raw_models) -> dict[str, dict[str, str | None]]:
+    """Validate and normalize `settings['models']` -> `{stage: {'llm': str|None, 'model': str|None}}`."""
+    if not isinstance(raw_models, dict):
+        raise ValueError("'models' must be a JSON object mapping stage names to {llm, model}")
+    unknown_stages = sorted(set(raw_models) - set(MODEL_STAGES))
+    if unknown_stages:
+        raise ValueError(f"unknown stage(s) in models: {', '.join(unknown_stages)} "
+                         f"(allowed: {', '.join(MODEL_STAGES)})")
+    normalized: dict[str, dict[str, str | None]] = {}
+    for stage, entry in raw_models.items():
+        if entry is None:
+            continue
+        llm_val: str | None = None
+        model_val: str | None = None
+        if isinstance(entry, str):
+            text = entry.strip()
+            if not text or text.lower() == "auto":
+                continue
+            if ":" in text:
+                cand_llm, cand_model = text.split(":", 1)
+                if cand_llm.strip() in KNOWN_LLM_BACKENDS:
+                    llm_val = cand_llm.strip()
+                    model_val = cand_model.strip() or None
+                else:
+                    raise ValueError(f"models.{stage}: unknown llm backend {cand_llm.strip()!r}")
+            elif stage in VISION_CLAUDE_STAGES:
+                llm_val, model_val = "claude", text
+            else:
+                raise ValueError(
+                    f"models.{stage}: string value must be '<llm>:<model>' or an object {{\"llm\": ..., \"model\": ...}}"
+                )
+        elif isinstance(entry, dict):
+            bad_keys = sorted(set(entry) - {"llm", "model"})
+            if bad_keys:
+                raise ValueError(f"models.{stage}: unexpected key(s) {', '.join(map(str, bad_keys))} "
+                                 "(only 'llm' and 'model' are allowed)")
+            raw_llm = entry.get("llm")
+            raw_model = entry.get("model")
+            if raw_llm is not None:
+                if not isinstance(raw_llm, str):
+                    raise ValueError(f"models.{stage}.llm must be a string")
+                cleaned_llm = raw_llm.strip()
+                if cleaned_llm and cleaned_llm.lower() != "auto":
+                    llm_val = cleaned_llm
+            if raw_model is not None:
+                if not isinstance(raw_model, str):
+                    raise ValueError(f"models.{stage}.model must be a string")
+                cleaned_model = raw_model.strip()
+                if cleaned_model and cleaned_model.lower() != "auto":
+                    model_val = cleaned_model
+        else:
+            raise ValueError(f"models.{stage} must be an object {{\"llm\": ..., \"model\": ...}} or '<llm>:<model>'")
+
+        if stage in VISION_CLAUDE_STAGES:
+            if llm_val not in (None, "claude"):
+                raise ValueError(f"models.{stage}.llm must be 'claude' (Vision stages require Claude CLI)")
+            llm_val = "claude"
+        else:
+            if llm_val is not None and llm_val not in KNOWN_LLM_BACKENDS:
+                raise ValueError(f"models.{stage}.llm must be one of {', '.join(KNOWN_LLM_BACKENDS)}: {llm_val!r}")
+            if model_val is not None and llm_val is None:
+                raise ValueError(f"models.{stage}: 'llm' is required when 'model' is specified")
+
+        if llm_val is not None or model_val is not None:
+            normalized[stage] = {"llm": llm_val, "model": model_val}
+    return normalized
+
+
+def inspect_user_settings() -> dict:
+    """Inspect settings file without printing warnings; returns {'path', 'exists', 'ok', 'error', 'settings'}."""
+    try:
+        path, candidates = resolve_settings_path(strict=True)
+    except ValueError as exc:
+        raw_override = os.environ.get("PAPER_JA_CONFIG", "").strip()
+        return {"path": raw_override or None, "exists": False, "ok": False, "error": str(exc), "settings": {}}
+    default_target = str(candidates[0]) if candidates else None
+    if path is None:
+        return {"path": default_target, "exists": False, "ok": True, "error": None, "settings": {}}
+    try:
+        settings = load_user_settings(strict=True)
+        return {"path": str(path), "exists": True, "ok": True, "error": None, "settings": settings}
+    except ValueError as exc:
+        return {"path": str(path), "exists": True, "ok": False, "error": str(exc), "settings": {}}
+
+
+def load_user_settings(*, strict: bool = False) -> dict:
+    """Non-secret settings only; anything that looks like a credential is ignored.
+    With `strict=True`, malformed JSON or invalid `models`/`default_audit_mode` raises ValueError."""
+    path, _ = resolve_settings_path(strict=strict)
     if path is None:
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"unreadable settings file {path}: {type(exc).__name__}: {exc}") from None
         print(f"[warn] ignoring unreadable settings file {path}: {type(exc).__name__}", file=sys.stderr)
         return {}
     if not isinstance(data, dict):
+        if strict:
+            raise ValueError(f"settings file {path} must contain a JSON object")
         return {}
-    if any(re.search(r"key|secret", str(k), re.I) for k in data):
+    if any(re.search(r"key|secret|token|password", str(k), re.I) for k in data):
         print(f"[warn] {path}: credential-like entries are ignored; use an environment variable or keychain",
               file=sys.stderr)
-    return {k: data[k] for k in SETTING_KEYS if k in data}
+    out = {k: data[k] for k in SETTING_KEYS if k in data and k != "models"}
+    if "default_audit_mode" in out and out["default_audit_mode"] is not None:
+        mode = str(out["default_audit_mode"]).strip()
+        if mode not in VALID_AUDIT_MODES:
+            if strict:
+                raise ValueError(f"{path}: default_audit_mode must be auto, cross or single: {mode!r}")
+            print(f"[warn] {path}: ignoring invalid default_audit_mode {mode!r}", file=sys.stderr)
+            out.pop("default_audit_mode", None)
+        else:
+            out["default_audit_mode"] = mode
+    if "models" in data and data["models"] is not None:
+        try:
+            out["models"] = validate_models_config(data["models"])
+        except ValueError as exc:
+            if strict:
+                raise ValueError(f"{path}: {exc}") from None
+            print(f"[warn] {path}: ignoring invalid models config ({exc})", file=sys.stderr)
+    return out
+
+
+def audit_stamp_uses_lightweight(adata: dict) -> bool:
+    """True when an automated `audit_paper` stamp used a lightweight model tier.
+    Human `mark-audited` stamps (without `backend:model` tokens or `note == 'audit_paper'`) are not matched."""
+    for field in ("primary_model", "verifier_model"):
+        if is_lightweight_model(str(adata.get(field) or "")):
+            return True
+    reviewer = str(adata.get("reviewer") or "")
+    if adata.get("note") == "audit_paper":
+        for seg in reviewer.split("+"):
+            part = seg.strip()
+            model_tok = part.split(":", 1)[1].strip() if ":" in part else part
+            if is_lightweight_model(model_tok):
+                return True
+    return False
 
 
 def pick_default_llm(found: dict) -> str:
