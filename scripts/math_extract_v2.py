@@ -178,13 +178,25 @@ def is_algorithm_title(line: "Line") -> bool:
     return rest.startswith(":") or bool(re.search(r"bold|medi|cmbx", line.glyphs[0]["font"], re.I))
 
 
-def is_jstor_cover(doc: fitz.Document) -> bool:
-    if len(doc) < 2:
-        return False
-    text = re.sub(r"\s+", " ", doc[0].get_text())
-    return "JSTOR" in text and any(
-        k in text for k in ("Terms and Conditions", "not-for-profit service", "Your use of the JSTOR archive")
+def _is_wrapper_cover_text(text: str) -> bool:
+    return (
+        ("JSTOR" in text and any(k in text for k in ("not-for-profit service", "Your use of the JSTOR archive")))
+        or ("Full Terms & Conditions of access and use can be found at" in text and "tandfonline.com" in text)
+        or ("Delft University of Technology" in text and "Document Version" in text and "Citation (APA)" in text)
+        or ("Munich Personal RePEc Archive" in text and "MPRA Paper No." in text)
     )
+
+
+def leading_cover_pages(doc: fitz.Document) -> list[int]:
+    """1-based page numbers of leading institutional-repository or publisher wrapper cover sheets."""
+    skipped: list[int] = []
+    for idx in range(min(2, max(0, len(doc) - 1))):
+        text = re.sub(r"\s+", " ", doc[idx].get_text())
+        if _is_wrapper_cover_text(text):
+            skipped.append(idx + 1)
+        else:
+            break
+    return skipped
 
 
 def is_math_symbol(char: str) -> bool:
@@ -1412,9 +1424,9 @@ def extract_v2_candidates(pdf_path: Path, out_dir: Path, *, requires_text_layer:
     with fitz.open(pdf_path) as doc:
         page_bars_map = {p_idx + 1: collect_horizontal_bars(page) for p_idx, page in enumerate(doc)}
         raw_pages = read_lines(doc, pdf_path=Path(pdf_path))
-        skipped_cover_pages = [1] if is_jstor_cover(doc) else []
-        if skipped_cover_pages:
-            raw_pages[0] = []
+        skipped_cover_pages = leading_cover_pages(doc)
+        for cp in skipped_cover_pages:
+            raw_pages[cp - 1] = []
         pages, dropped = remove_furniture(raw_pages, doc)
         pages, fig_dropped = remove_figures(pages, doc)
         dropped.extend(fig_dropped)

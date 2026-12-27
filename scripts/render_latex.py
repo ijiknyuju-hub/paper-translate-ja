@@ -1073,7 +1073,7 @@ def render_latex_document(
                 body_chunks.append(f"\n\n\\begin{{jathm}}{t_body}\\end{{jathm}}\n\n")
         elif blk.kind == "proof":
             cleaned_prf = TRAILING_QED_RE.sub("", blk.text.strip())
-            cleaned_prf = re.sub(r"^証明\s*[.．:：]?\s*", "", cleaned_prf)
+            cleaned_prf = re.sub(r"^証明\s*[.．:：。]?\s*", "", cleaned_prf)
             p_body = _format_theorem_inline_items(
                 attach_inline_footnotes(inject_latex_text(cleaned_prf, doc, allow_display=True, punctuation=punctuation).strip())
             )

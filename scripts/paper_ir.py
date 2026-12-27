@@ -11,6 +11,7 @@ Supports both:
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 import csv
 import io
@@ -19,7 +20,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from common import find_source_pdf, sha256_file, strip_cell_math_spans, sub_cell_math_spans
+from common import extract_cell_math_spans, find_source_pdf, sha256_file, strip_cell_math_spans, sub_cell_math_spans
 
 
 EQ_RE = re.compile(r"⟦EQ:([A-Za-z0-9._-]+)⟧")
@@ -413,9 +414,8 @@ def _clean_token(raw: str) -> str:
 def _extract_bib_fields(citation: str, status_info: dict[str, str], paper_id: str) -> tuple[str, str, str, str, str]:
     authors = status_info.get("intended_authors_year", "")
     title_en = status_info.get("intended_title", "")
-    doi = status_info.get("intended_doi", "")
-    if _clean_token(doi) in ("未記載", "none", "n/a", "-"):
-        doi = ""
+    raw_doi = re.split(r"[（(;；]", status_info.get("intended_doi", ""), maxsplit=1)[0].strip()
+    doi = "" if _clean_token(raw_doi).lower() in ("未記載", "なし", "無し", "未確認", "none", "n/a", "-") else raw_doi
     doi_m = re.search(r"(10\.\d{4,9}/[^\s,;）)]+)", doi or citation)
     doi_clean = doi_m.group(1).rstrip(".") if doi_m else ""
 
@@ -706,15 +706,40 @@ def auditable_hashes(input_hashes: dict[str, str]) -> dict[str, str]:
 
 
 def math_audit_hashes(root: Path) -> dict[str, str]:
-    """Files bound by the math audit stamp (`meta/math_audit.json`)."""
+    """Files bound by the math audit stamp (`meta/math_audit.json`).
+
+    Excludes `tables-ja/*.tsv` so running `audit-math` before `translate` stays valid after prose
+    table translation; `math_stamp_valid` separately checks `tables-ja` math-span parity.
+    """
     lay = PaperLayout(root)
     files = [lay.equations_json, lay.inline_math_json, lay.macros_tex, *sorted(lay.sections.glob("*.txt")),
-             *sorted(lay.tables.glob("*.tsv")), *sorted(lay.tables_ja.glob("*.tsv"))]
+             *sorted(lay.tables.glob("*.tsv"))]
     out = {f.relative_to(root).as_posix(): sha256_file(f) for f in files if f.is_file()}
     pdf = find_source_pdf(root)
     if pdf:
         out["source_pdf"] = sha256_file(pdf)
     return out
+
+
+def _tables_ja_math_matches(lay: PaperLayout) -> bool:
+    if not lay.tables_ja.is_dir():
+        return True
+    for ja_tsv in sorted(lay.tables_ja.glob("*.tsv")):
+        en_tsv = lay.tables / ja_tsv.name
+        if not en_tsv.is_file():
+            return False
+        en_rows = [r for r in csv.reader(io.StringIO(en_tsv.read_text(encoding="utf-8-sig")), delimiter="\t") if any(c.strip() for c in r)]
+        ja_rows = [r for r in csv.reader(io.StringIO(ja_tsv.read_text(encoding="utf-8-sig")), delimiter="\t") if any(c.strip() for c in r)]
+        if len(en_rows) != len(ja_rows):
+            return False
+        for er, jr in zip(en_rows, ja_rows):
+            if len(er) != len(jr):
+                return False
+            for ec, jc in zip(er, jr):
+                if (Counter(extract_cell_math_spans(ec)) != Counter(extract_cell_math_spans(jc))
+                        or Counter(IM_RE.findall(ec)) != Counter(IM_RE.findall(jc))):
+                    return False
+    return True
 
 
 def math_stamp_valid(root: Path) -> bool:
@@ -728,7 +753,16 @@ def math_stamp_valid(root: Path) -> bool:
         if is_lightweight_model(str(data.get("model") or "")):
             return False
         current = math_audit_hashes(root)
-        return data.get("passed") is True and "source_pdf" in current and data.get("hashes") == current
+        recorded = {
+            k: v for k, v in (data.get("hashes") or {}).items()
+            if not str(k).startswith("rebuild/tables-ja/")
+        }
+        return (
+            data.get("passed") is True
+            and "source_pdf" in current
+            and recorded == current
+            and _tables_ja_math_matches(PaperLayout(root))
+        )
     except Exception:
         return False
 

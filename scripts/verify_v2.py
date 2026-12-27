@@ -89,14 +89,28 @@ JA_NON_CP932 = frozenset("剝頰塡")
 RELATION_RE = re.compile(r"[=<>]|\\(?:le|ge|leq|geq|neq|ne|in)(?![A-Za-z])")
 
 
+_UNIT_NUM_RE = re.compile(r"(?<![A-Za-z0-9_.])(?:\d+(?:\.\d+)?|\.\d+)(?=(?:[A-Za-z]{1,4}(?![A-Za-z0-9_])|[^A-Za-z0-9_]|$))")
+
+
+def _canon_num_token(tok: str) -> str:
+    s = str(tok).replace(",", "").lstrip("+-−").strip()
+    if s.startswith("."):
+        s = "0" + s
+    return s
+
+
 def _drop_comma_only(missing, en_text: str, ja_text: str):
-    """Drop stored `missing_numeric_literals` that differ only by thousands separators (`3,000` / `3000`)."""
+    """Drop stored `missing_numeric_literals` that differ only by thousands separators (`3,000` / `3000`),
+    leading-dot decimals (`.26` / `0.26`), or unit attachment (`100 m` / `100m`)."""
     if not isinstance(missing, (dict, list)):
         return missing
-    en, ja = (Counter(NUM_RE.findall(strip_digit_commas(PLACEHOLDER_RE.sub("", t)))) for t in (en_text, ja_text))
+    en, ja = (
+        Counter(_canon_num_token(x) for x in _UNIT_NUM_RE.findall(strip_digit_commas(PLACEHOLDER_RE.sub("", t))))
+        for t in (en_text, ja_text)
+    )
 
     def comma_only(token) -> bool:
-        key = str(token).replace(",", "").lstrip("+-−")
+        key = _canon_num_token(token)
         return en[key] > 0 and ja[key] >= en[key]
 
     if isinstance(missing, dict):

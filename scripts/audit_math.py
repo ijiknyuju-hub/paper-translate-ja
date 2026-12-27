@@ -832,7 +832,18 @@ def audit_math(paper_dir: Path, model: str | None = None, vision=None, dry_run: 
                 pending_items.append(it)
 
         all_cached = bool(items) and not pending_items
+        stamp_recall = None
         if all_cached:
+            prev_stamp_path = paper_dir / "meta/math_audit.json"
+            if prev_stamp_path.is_file():
+                try:
+                    prev_s = json.loads(prev_stamp_path.read_text(encoding="utf-8-sig"))
+                    if (isinstance(prev_s, dict) and prev_s.get("passed") is True
+                            and prev_s.get("model") == model
+                            and isinstance(prev_s.get("math_canary_recall"), (int, float))):
+                        stamp_recall = float(prev_s["math_canary_recall"])
+                except ValueError:
+                    pass
             canaries, detail, recall = [], [], None
         else:
             canaries = make_canaries(items)
@@ -945,7 +956,8 @@ def audit_math(paper_dir: Path, model: str | None = None, vision=None, dry_run: 
               "math_canary_recall": round(recall, 3) if recall is not None else None, "canaries": detail,
               "symbol_sweep": {"symbols": sorted(swaps), "reread": [f"{s['kind']}:{s['ref']}" for s in suspects]}, "applied": applied,
               "unresolved": unresolved, "source_erratum_suspects": erratum, "call_errors": reader.errors}
-    _write_stamp(paper_dir, {"mode": "vision", "model": model, "passed": passed, "math_canary_recall": recall,
+    _write_stamp(paper_dir, {"mode": "vision", "model": model, "passed": passed,
+                             "math_canary_recall": recall if recall is not None else stamp_recall,
                              "applied": len(applied), "unresolved": len(unresolved),
                              "unlocated": data["unlocated"]})
     out = paper_dir / "_scratch/math-audit/report.json"
