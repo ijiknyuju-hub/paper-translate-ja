@@ -87,6 +87,8 @@ Not differences: italic versus upright words, spacing, \displaystyle, aligned/ga
 equation numbers, trailing punctuation, equivalent commands.
 kind DROP_CHECK: these glyphs were removed from the text. status "ok" if nothing mathematical is lost (running
 head, page or footnote number, table or figure content, or already present in the context); else "mismatch".
+kind TEXT_CHECK: these glyphs were kept as plain non-mathematical text. status "ok" if the printed text is ordinary
+prose, URL, or identifier with no lost subscripts, superscripts, accents, or formula structure; else "mismatch".
 
 Answer with ONLY a JSON array, one object per item, keys in exactly this order:
 {"id": "...", "printed_latex": "what the page prints", "diff_note": "the difference, or empty if identical",
@@ -246,19 +248,28 @@ def collect_items(paper_dir: Path, doc) -> dict:
         value = entry.get("latex") if isinstance(entry, dict) else entry
         resolved[cid] = value if value is not None else cand.get("auto_latex")
 
+    def _fill_mc(cid_key: str) -> str:
+        val = resolved.get(cid_key)
+        if val == "drop":
+            return ""
+        if val in (False, "false"):
+            return str((candidates.get(cid_key) or {}).get("raw") or "")
+        return f"${val or '?'}$"
+
     def cid_context(cid: str, occ: dict) -> str:
         text = block_text.get(occ.get("block"), "")
         token = f"⟦MC:{cid}⟧"
         at = text.find(token)
         if at < 0:
             return ""
-        fill = lambda s: re.sub(r"⟦MC:(\w+)⟧", lambda m: f"${resolved.get(m.group(1)) or '?'}$", s)
+        fill = lambda s: re.sub(r"⟦MC:(\w+)⟧", lambda m: _fill_mc(m.group(1)), s)
         return f"{fill(text[:at])[-60:]}>>>{fill(token)}<<<{fill(text[at + len(token):])[:60]}"
 
     stems = [p.stem for p in sorted((paper_dir / "sections").glob("*.txt")) if not is_reference_stem(p.stem, set())]
     uses: dict[str, list[dict]] = defaultdict(list)  # IM id -> section occurrences
     eq_uses: dict[str, dict] = {}
     table_pages: dict[str, int | None] = {}
+    unlocated: list[str] = []
     for stem in stems:
         paras = _paras(paper_dir / "sections" / f"{stem}.txt")
 
@@ -279,13 +290,17 @@ def collect_items(paper_dir: Path, doc) -> dict:
                     page = near(p_i)  # a formula standing alone, e.g. inside an algorithm
                 occ = {"stem": stem, "para": p_i, "page": page, "context": _context(para, m.start(), m.end(), inline)}
                 if m.group(1) == "IM":
+                    if m.group(2) not in inline:
+                        unlocated.append(f"IM:{m.group(2)}")
                     uses[m.group(2)].append(occ)
                 else:
+                    if m.group(2) not in equations:
+                        unlocated.append(f"EQ:{m.group(2)}")
                     eq_uses.setdefault(m.group(2), occ)
 
+    unlocated = list(dict.fromkeys(unlocated))
     flags = census({**{f"EQ:{k}": v for k, v in equations.items()}, **{f"IM:{k}": v for k, v in inline.items()}})
     items: list[dict] = []
-    unlocated: list[str] = []
 
     def add(kind: str, ref: str, latex: str, page: int, context: str, **extra) -> None:
         items.append({"kind": kind, "ref": ref, "latex": latex, "page": page, "context": context,
@@ -349,12 +364,28 @@ def collect_items(paper_dir: Path, doc) -> dict:
                               "table": tsv.name,
                               "context": f"cell of {tsv.stem}", "flags": []})
 
+    def _occ_inside_url(cid: str, occ: dict) -> bool:
+        raw_b = block_text.get(occ.get("block"), "")
+        token = f"⟦MC:{cid}⟧"
+        at = raw_b.find(token)
+        if at < 0:
+            return False
+        expanded_left = re.sub(r"⟦MC:(\w+)⟧", lambda m: str((candidates.get(m.group(1)) or {}).get("raw") or ""), raw_b[:at])
+        tail = expanded_left.rsplit(None, 1)[-1] if expanded_left and not expanded_left[-1].isspace() else ""
+        return bool(re.search(r"(?:https?://|www\.)", tail, re.I))
+
     mathy = lambda c: bool(re.search(r":(?:sub|sup)\b|[\u0370-\u03ff]|[=≤≥∑∈]", c.get("signature", "") + c.get("raw", "")))
     dropped = [(cid, c) for cid, c in candidates.items()
-               if resolved.get(cid) in ("drop", "false", False) and mathy(c) and c.get("occurrences")]
+               if resolved.get(cid) == "drop" and mathy(c) and c.get("occurrences")]
     for cid, cand in dropped[:MAX_DROP_CHECKS]:
         occ = cand["occurrences"][0]
         add("DROP_CHECK", cid, f"(removed glyphs: {cand.get('raw', '')})", occ["page"], cid_context(cid, occ))
+    kept_text = [(cid, c) for cid, c in candidates.items()
+                 if resolved.get(cid) in (False, "false") and mathy(c) and c.get("occurrences")
+                 and not all(_occ_inside_url(cid, o) for o in c["occurrences"])]
+    for cid, cand in kept_text[:MAX_DROP_CHECKS]:
+        occ = next(o for o in cand["occurrences"] if not _occ_inside_url(cid, o))
+        add("TEXT_CHECK", cid, f"(kept as plain text: {cand.get('raw', '')})", occ["page"], cid_context(cid, occ))
     return {"items": items, "unlocated": unlocated, "uses": uses, "equations": equations, "inline": inline,
             "census_flagged": sum(bool(v) for v in flags.values())}
 
@@ -494,6 +525,41 @@ def _first_sub(pattern: str, repl, tex: str) -> str | None:
     return out if n and out != tex else None
 
 
+def _fallback_symbol_mutation(tex: str) -> str | None:
+    """Fallback mutation for short formulas (`x`, `\\alpha`, `p=c`, `\\mathcal{F}`) where structural mutations do not apply."""
+    greek_swaps = {
+        r"\alpha": r"\beta", r"\beta": r"\alpha", r"\gamma": r"\delta", r"\delta": r"\gamma",
+        r"\varepsilon": r"\delta", r"\epsilon": r"\delta", r"\zeta": r"\eta", r"\eta": r"\zeta",
+        r"\lambda": r"\mu", r"\mu": r"\lambda", r"\theta": r"\phi", r"\phi": r"\theta", r"\varphi": r"\theta",
+        r"\sigma": r"\tau", r"\tau": r"\sigma", r"\pi": r"\rho", r"\rho": r"\pi", r"\omega": r"\theta",
+        r"\Delta": r"\Omega", r"\Omega": r"\Delta", r"\Gamma": r"\Lambda", r"\Lambda": r"\Gamma",
+        r"\infty": "0", r"\emptyset": r"\{0\}", r"\varnothing": r"\{0\}",
+    }
+    for g_src, g_dst in greek_swaps.items():
+        pat = re.escape(g_src) + r"(?![A-Za-z])"
+        if re.search(pat, tex):
+            return re.sub(pat, lambda _m: g_dst, tex, count=1)
+    if "=" in tex and r"\neq" not in tex:
+        return tex.replace("=", r"\neq ", 1)
+    for m in re.finditer(r"(?<!\\)[A-Za-z]", tex):
+        idx = m.start()
+        # Skip letters that belong to a LaTeX command name (`\mathcal`, `\mathrm`, etc.)
+        k = idx - 1
+        while k >= 0 and tex[k].isalpha():
+            k -= 1
+        if k >= 0 and tex[k] == "\\":
+            continue
+        ch = m.group(0)
+        rep = ("y" if ch == "x" else "x") if ch.islower() else ("G" if ch == "F" else "F")
+        return tex[:idx] + rep + tex[idx + 1 :]
+    m_num = re.search(r"\d", tex)
+    if m_num:
+        d = m_num.group(0)
+        rep_d = "2" if d == "1" else "1"
+        return tex[: m_num.start()] + rep_d + tex[m_num.end() :]
+    return None
+
+
 MUTATIONS = {
     "sub<->sup": lambda t: _first_sub(r"(?<=[A-Za-z}])_(?=\{?[A-Za-z0-9])(?<!sum_)(?<!prod_)(?<!max_)(?<!min_)", "^", t)
     if not re.search(r"\\(?:sum|prod|max|min|lim|int)_", t) and "^" not in t else None,
@@ -512,15 +578,15 @@ MUTATIONS = {
 
 
 def make_canaries(items: list[dict]) -> list[dict]:
-    """One planted error per mutation type, on real formulas from as few pages as possible."""
-    pool = [it for it in items if it["kind"] != "DROP_CHECK" and "table" not in it]
+    """One planted error per mutation type, on real formulas (including table math and symbol fallback when needed)."""
+    pool = [it for it in items if it["kind"] in ("EQ", "IM")]
     weight = Counter(it["page"] for it in pool for fn in MUTATIONS.values() if fn(it["latex"]))
     used: set[str] = set()
     pages: set[int] = set()
     out = []
     for name, fn in MUTATIONS.items():
         options = [it for it in pool if it["ref"] not in used and fn(it["latex"])]
-        options.sort(key=lambda it: (it["page"] not in pages, -weight[it["page"]], it["kind"] != "EQ", it["ref"]))
+        options.sort(key=lambda it: ("table" in it, it["page"] not in pages, -weight[it["page"]], it["kind"] != "EQ", it["ref"]))
         if not options:
             continue
         it = options[0]
@@ -529,6 +595,14 @@ def make_canaries(items: list[dict]) -> list[dict]:
         out.append({**{k: v for k, v in it.items() if k != "id"}, "latex": fn(it["latex"]),
                     "context": it["context"].split(">>>")[0] + ">>> (formula) <<<" + it["context"].split("<<<")[-1]
                     if ">>>" in it["context"] else it["context"], "mutation": name, "original": it["latex"]})
+    if not out:
+        for it in sorted(pool, key=lambda it: ("table" in it, it["kind"] != "EQ", it["ref"])):
+            mut = _fallback_symbol_mutation(it["latex"])
+            if mut:
+                out.append({**{k: v for k, v in it.items() if k != "id"}, "latex": mut,
+                            "context": it["context"].split(">>>")[0] + ">>> (formula) <<<" + it["context"].split("<<<")[-1]
+                            if ">>>" in it["context"] else it["context"], "mutation": "symbol", "original": it["latex"]})
+                break
     return out
 
 
@@ -769,12 +843,13 @@ def audit_math(paper_dir: Path, model: str | None = None, vision=None, dry_run: 
                        if it["page"] in {c["page"] for c in canaries} and it["ref"] not in refs][:5]
             canary_batch = sorted(canaries + fillers, key=lambda it: (it["page"], it["ref"]))
             batches = make_batches(pending_items) + ([canary_batch] if canary_batch else [])
-            replies.update(reader.read(batches))
+            if batches:
+                replies.update(reader.read(batches))
 
             detail = [{"mutation": c["mutation"], "page": c["page"], "original": c["original"], "planted": c["latex"],
                        "detected": verdict(replies.get(c["id"])) == "mismatch",
                        "note": (replies.get(c["id"]) or {}).get("diff_note", "")} for c in canaries]
-            recall = sum(d["detected"] for d in detail) / len(detail) if detail else 0.0
+            recall = (sum(d["detected"] for d in detail) / len(detail)) if detail else None
 
         # A glyph misread once by the transcriber tends to recur, and the reader tends to wave the
         # repeats through: re-read every other use of a replaced symbol with that fact as a hint.
@@ -783,7 +858,7 @@ def audit_math(paper_dir: Path, model: str | None = None, vision=None, dry_run: 
             r = replies.get(it["id"]) or {}
             if verdict(r or None) == "mismatch" and r.get("fixed_latex"):
                 swaps |= symbol_swaps(it["latex"], str(r["fixed_latex"]))
-        suspects = [it for it in items if it["kind"] != "DROP_CHECK" and verdict(replies.get(it["id"])) == "ok"
+        suspects = [it for it in items if it["kind"] in ("EQ", "IM") and verdict(replies.get(it["id"])) == "ok"
                     and swaps & set(_TOKEN.findall(it["latex"]))]
         for it in suspects:
             hit = ", ".join(sorted(swaps & set(_TOKEN.findall(it["latex"]))))
@@ -791,7 +866,12 @@ def audit_math(paper_dir: Path, model: str | None = None, vision=None, dry_run: 
         if suspects:
             replies.update(reader.read(make_batches(suspects)))
 
-        trusted = all_cached or (bool(detail) and recall >= MIN_CANARY_RECALL)
+        has_formulas = any(it["kind"] in ("EQ", "IM") for it in items)
+        trusted = (
+            all_cached
+            or (not has_formulas)
+            or (bool(detail) and recall is not None and recall >= MIN_CANARY_RECALL)
+        )
         if trusted and items:
             for it in items:
                 ck = _cache_key(pdf_sha256, model, it)
@@ -817,6 +897,8 @@ def audit_math(paper_dir: Path, model: str | None = None, vision=None, dry_run: 
                 new = str(r.get("fixed_latex") or "").strip().strip("$").strip()
                 if it["kind"] == "DROP_CHECK":
                     unresolved.append({**base, "reason": "dropped math; restore it by hand"})
+                elif it["kind"] == "TEXT_CHECK":
+                    unresolved.append({**base, "reason": "math kept as plain text; transcribe as LaTeX"})
                 elif not new or new == it["latex"]:
                     unresolved.append({**base, "reason": "no replacement offered"})
                 elif hit := unsafe_tex(new):

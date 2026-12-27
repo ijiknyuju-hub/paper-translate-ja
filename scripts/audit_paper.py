@@ -673,12 +673,50 @@ def _with_context(it: dict, by_id: dict[str, dict]) -> dict:
     return entry
 
 
-def select_verification_items(items, results, changed_ids, seed: int = 42) -> list[dict]:
+def _reserve_canary_donors(items: list[dict], excluded_ids: set[str], seed: int = 42, count: int = 3) -> set[str]:
+    """Pre-reserve mutatable non-excluded paragraphs so `inject_verifier_canaries` always gets 3 clean donors."""
+    rng = random.Random(seed + 101)
+    pool = [it for it in items if it.get("kind", "para") == "para" and it["id"] not in excluded_ids]
+    rng.shuffle(pool)
+    reserved: set[str] = set()
+    order = sorted(
+        VERIFIER_CANARY_TYPES[:count],
+        key=lambda t: sum(bool(MUTATORS[t](i["en"], i["ja"])) for i in pool),
+    )
+    for kind in order:
+        for it in pool:
+            if it["id"] in reserved:
+                continue
+            if MUTATORS[kind](it["en"], it["ja"]):
+                reserved.add(it["id"])
+                break
+    if not reserved:
+        for it in pool:
+            if MUTATORS["instant_duration_flip"](it["en"], it["ja"]):
+                reserved.add(it["id"])
+                break
+    return reserved
+
+
+def select_verification_items(items, results, changed_ids, seed: int = 42,
+                              priority_ids: list[str] | None = None) -> list[dict]:
     changed = set(changed_ids)
+    # Only reserve canary donors against `priority_ids` (manual adopt) so manual-all papers never starve
+    # `emit_verification_pack` of non-overlapping canary donors, while leaving normal `long_ok` sampling untouched.
+    reserved_donors = _reserve_canary_donors(items, changed, seed=seed) if priority_ids else set()
+    prio = [pid for pid in (priority_ids or []) if pid not in changed and pid not in reserved_donors]
+    prio_set = set(prio)
     by_id = {it["id"]: it for it in items}
-    selected = [_with_context(it, by_id) for it in items if it["id"] in changed]
-    long_ok = [it for it in items if it["id"] not in changed and results.get(it["id"], {}).get("status") == "ok"
+    selected = [_with_context(it, by_id) for it in items if it["id"] in changed or it["id"] in prio_set]
+    long_ok = [it for it in items if it["id"] not in changed and it["id"] not in prio_set
+               and it["id"] not in reserved_donors
+               and results.get(it["id"], {}).get("status") == "ok"
                and english_word_count(it["en"]) >= 30]
+    if not selected and not long_ok and reserved_donors:
+        # Very short manual paper (<4 paras): release one donor so `selected` is non-empty.
+        long_ok = [it for it in items if it["id"] not in changed
+                   and results.get(it["id"], {}).get("status") == "ok"
+                   and english_word_count(it["en"]) >= 30] or [it for it in items if it["id"] in reserved_donors][:1]
     n = min(len(long_ok), max(3, min(10, math.ceil(len(long_ok) * 0.10))))
     sampled = [_with_context(it, by_id) for it in random.Random(seed).sample(long_ok, n)]
     return selected + sampled
@@ -768,8 +806,9 @@ def _blocking(res: dict[str, dict]) -> list[dict]:
             if v["status"] == "mismatch" and v["severity"] in BLOCKING]
 
 
-def run_cross_verification(items, results, changed_ids, llm, glossary: list | None = None, seed: int = 42) -> dict:
-    selected = select_verification_items(items, results, changed_ids, seed)
+def run_cross_verification(items, results, changed_ids, llm, glossary: list | None = None, seed: int = 42,
+                           priority_ids: list[str] | None = None) -> dict:
+    selected = select_verification_items(items, results, changed_ids, seed, priority_ids=priority_ids)
     if not selected:
         empty_canary = {"canary_recall": None, "planted": 0, "detail": []}
         return {"ran": False, "reason": "nothing to verify", "checked_ids": [], "residual_blocking": [],
@@ -1012,7 +1051,10 @@ def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: i
     verification = {"ran": False, "reason": "no verifier", "residual_blocking": [], "missing": [], "calls": [],
                     "canary": {"canary_recall": None, "planted": 0, "detail": []}, "canary_recall": None}
     if verifier is not None:
-        verification = run_cross_verification(items, results, patched["changed_ids"], verifier, glossary, seed)
+        verification = run_cross_verification(
+            items, results, patched["changed_ids"], verifier, glossary, seed,
+            priority_ids=_manual_edited_ids(paper_dir, items),
+        )
 
     v_planted = (verification.get("canary") or {}).get("planted", 0)
     v_recall = verification.get("canary_recall")
@@ -1236,6 +1278,28 @@ def _prior_unverified_ids(paper_dir: Path) -> list[str]:
     return list(dict.fromkeys(carry))
 
 
+def _manual_edited_ids(paper_dir: Path, items: list[dict]) -> list[str]:
+    """Paragraph IDs explicitly recorded by `adopt` (`edited_paragraphs`); ignores auto-patch `result=manual`."""
+    item_ids = {it["id"] for it in items}
+    found: list[str] = []
+    for meta_p in sorted((Path(paper_dir) / "ja/parts").glob("*.ja.txt.meta.json")):
+        stem = meta_p.name[: -len(".ja.txt.meta.json")]
+        try:
+            mdata = json.loads(meta_p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(mdata, dict) or mdata.get("result") != "manual":
+            continue
+        explicit = mdata.get("edited_paragraphs")
+        if not isinstance(explicit, list):
+            continue
+        for idx in explicit:
+            cid = f"{stem}:{idx}"
+            if cid in item_ids and cid not in found:
+                found.append(cid)
+    return found
+
+
 def emit_verification_pack(
     paper_dir: Path,
     report: dict,
@@ -1265,7 +1329,8 @@ def emit_verification_pack(
         [a["id"] for a in report.get("applied", [])]
         + [cid for cid in (carry_ids or []) if cid in item_ids]
     ))
-    selected = select_verification_items(items, prev_results, changed_ids, seed=seed)
+    manual_ids = _manual_edited_ids(paper_dir, items)
+    selected = select_verification_items(items, prev_results, changed_ids, seed=seed, priority_ids=manual_ids)
     if not selected:
         raise RuntimeError("cannot emit verify pack: no auditable items selected for verification")
 
@@ -1279,6 +1344,7 @@ def emit_verification_pack(
         if pruned_sel:
             selected = pruned_sel
     sel_ids_now = {it["id"] for it in selected}
+    deferred_manual_ids = [mid for mid in manual_ids if mid not in sel_ids_now]
     if any(c.get("source_id") in sel_ids_now for c in v_canaries):
         non_overlapping = [c for c in v_canaries if c.get("source_id") not in sel_ids_now]
         keep_cids = {c["id"] for c in non_overlapping}
@@ -1326,6 +1392,7 @@ def emit_verification_pack(
         "primary_lightweight": primary_lightweight,
         "selected_ids": [it["id"] for it in selected],
         "changed_ids": changed_ids,
+        "deferred_manual_ids": deferred_manual_ids,
         "manifest": v_manifest,
         "alias_to_real": alias_to_real,
         "hashes": hashes,

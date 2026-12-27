@@ -226,14 +226,17 @@ def math_mask(line: Line) -> list[bool]:
             emphasis.update(range(start, end))
         start = end
 
-    email_chars: set[int] = set()
-    for m in re.finditer(r"\S+@\S+", text):
-        email_chars.update(range(m.start(), m.end()))
+    literal_chars: set[int] = set()
+    for m in re.finditer(r"(?:https?://\S+|www\.\S+|\S+@\S+)", text, re.I):
+        end_pos = m.end()
+        while end_pos > m.start() and text[end_pos - 1] in ".,;:)]}>'\"":
+            end_pos -= 1
+        literal_chars.update(range(m.start(), end_pos))
 
     mask: list[bool] = []
     neutral: list[bool] = []
     for i, g in enumerate(glyphs):
-        if i in email_chars:
+        if i in literal_chars:
             mask.append(False)
             neutral.append(False)
             continue
@@ -265,11 +268,110 @@ def math_mask(line: Line) -> list[bool]:
     return mask
 
 
-def read_lines(doc: fitz.Document) -> list[list[Line]]:
+_BROKEN_LIGATURES: tuple[tuple[str, str], ...] = (
+    ("T", "Th"),
+    ("t", "tt"),
+    ("f", "ft"),
+    ("f", "ff"),
+    ("f", "fi"),
+    ("f", "fl"),
+    ("f", "ffi"),
+    ("f", "ffl"),
+)
+
+
+def _pdftotext_vocabs(pdf_path: Path | None) -> tuple[dict[int, set[str]], set[str]]:
+    """Extract per-page and document alphabetic word sets via `pdftotext` to repair broken ToUnicode ligatures."""
+    if not pdf_path or not shutil.which("pdftotext"):
+        return {}, set()
+    try:
+        import subprocess
+        proc = subprocess.run(
+            ["pdftotext", "-layout", str(pdf_path), "-"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+    except Exception:
+        return {}, set()
+    if proc.returncode != 0 or not proc.stdout:
+        return {}, set()
+    by_page: dict[int, set[str]] = {}
+    all_words: set[str] = set()
+    for p_idx, chunk in enumerate(proc.stdout.split("\f"), 1):
+        words = {w for w in re.findall(r"[A-Za-z]{2,}", chunk)}
+        if words:
+            by_page[p_idx] = words
+            all_words |= words
+    return by_page, all_words
+
+
+def _repair_broken_ligatures(glyphs: list[dict], page_vocab: set[str], doc_vocab: set[str]) -> list[dict]:
+    """Expand 1-char broken ligature glyphs (`Tis`->`This`, `htp`->`http`, `Lyf`->`Lyft`) into 1-char glyph dicts."""
+    if not doc_vocab:
+        return glyphs
+    out: list[dict] = []
+    n = len(glyphs)
+    i = 0
+    while i < n:
+        g = glyphs[i]
+        if not (len(g["text"]) == 1 and g["text"].isascii() and g["text"].isalpha() and not MATH_FONT_V2.search(g["font"])):
+            out.append(g)
+            i += 1
+            continue
+        j = i + 1
+        while j < n and len(glyphs[j]["text"]) == 1 and glyphs[j]["text"].isascii() and glyphs[j]["text"].isalpha() and not MATH_FONT_V2.search(glyphs[j]["font"]):
+            j += 1
+        word = "".join(x["text"] for x in glyphs[i:j])
+        is_short_italic = len(word) <= 3 and any(ITALIC_V2.search(x["font"]) for x in glyphs[i:j])
+        if len(word) < 2 or is_short_italic or word in page_vocab or word in doc_vocab:
+            out.extend(glyphs[i:j])
+            i = j
+            continue
+        repl_plan: dict[int, str] | None = None
+        for vocab in (page_vocab, doc_vocab):
+            if not vocab:
+                continue
+            hits: dict[str, dict[int, str]] = {}
+            for pos, ch in enumerate(word):
+                for src_ch, lig in _BROKEN_LIGATURES:
+                    if ch == src_ch:
+                        cand = word[:pos] + lig + word[pos + 1 :]
+                        if cand in vocab:
+                            hits.setdefault(cand, {pos: lig})
+            if len(hits) == 1:
+                repl_plan = next(iter(hits.values()))
+                break
+        if not repl_plan:
+            out.extend(glyphs[i:j])
+            i = j
+            continue
+        for offset, orig_g in enumerate(glyphs[i:j]):
+            lig = repl_plan.get(offset)
+            if not lig:
+                out.append(orig_g)
+                continue
+            x0, y0, x1, y1 = orig_g["bbox"]
+            step = (x1 - x0) / len(lig)
+            for k, ch in enumerate(lig):
+                out.append({
+                    **orig_g,
+                    "text": ch,
+                    "bbox": [x0 + step * k, y0, x0 + step * (k + 1), y1],
+                })
+        i = j
+    return out
+
+
+def read_lines(doc: fitz.Document, pdf_path: Path | None = None) -> list[list[Line]]:
     pages: list[list[Line]] = []
     flags = fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_LIGATURES
+    page_vocabs, doc_vocab = _pdftotext_vocabs(pdf_path)
     for p_num, page in enumerate(doc, 1):
         lines: list[Line] = []
+        p_vocab = page_vocabs.get(p_num, set())
         for bi, block in enumerate(page.get_text("rawdict", flags=flags)["blocks"]):
             if block["type"] != 0:
                 continue
@@ -286,6 +388,16 @@ def read_lines(doc: fitz.Document) -> list[list[Line]]:
                             "size": span["size"],
                         })
                 if glyphs and any(g["text"].strip() for g in glyphs):
+                    if doc_vocab:
+                        # Repair broken ToUnicode ligatures per span so span boundary indices stay aligned.
+                        repaired_glyphs: list[dict] = []
+                        repaired_bounds: list[int] = []
+                        b_ends = boundaries[1:] + [len(glyphs)]
+                        for b_start, b_end in zip(boundaries, b_ends):
+                            repaired_bounds.append(len(repaired_glyphs))
+                            repaired_glyphs.extend(_repair_broken_ligatures(glyphs[b_start:b_end], p_vocab, doc_vocab))
+                        glyphs = repaired_glyphs
+                        boundaries = repaired_bounds
                     item = Line(p_num, glyphs, bi)
                     msk = math_mask(item)
                     for idx in reversed(boundaries):
@@ -1299,7 +1411,7 @@ def extract_v2_candidates(pdf_path: Path, out_dir: Path, *, requires_text_layer:
 
     with fitz.open(pdf_path) as doc:
         page_bars_map = {p_idx + 1: collect_horizontal_bars(page) for p_idx, page in enumerate(doc)}
-        raw_pages = read_lines(doc)
+        raw_pages = read_lines(doc, pdf_path=Path(pdf_path))
         skipped_cover_pages = [1] if is_jstor_cover(doc) else []
         if skipped_cover_pages:
             raw_pages[0] = []

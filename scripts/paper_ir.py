@@ -53,6 +53,11 @@ CAPTION_JA = re.compile(
     r"(?:[.．:：—–-]|\s*$|[\s　]+(?!は|が|に|で|を|と|の|も|や|、|，|および|及び))", re.I
 )
 FOOTNOTE_JA = re.compile(r"^\[\^?(\d+)\]\s+(.+)$", re.S)
+EXPLICIT_FOOTNOTE_JA = re.compile(r"^\[\^(\d+)\]\s+(.+)$", re.S)
+BARE_FOOTNOTE_JA = re.compile(r"^\[(\d+)\]\s+(.+)$", re.S)
+# In English prose, `[1] dismissed ...` or `[1] and [2] show ...` uses `[1]` as the grammatical subject (citation),
+# whereas genuine English footnotes begin a new sentence/clause after `[1]` (capitalized word, quote, symbol, etc.).
+_EN_SUBJECT_CITATION_RE = re.compile(r"^\[(\d+)\]\s+(?!https?://|www\.)(?:[a-z]|,\s*\[\d+\])")
 
 _JA_CHAR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
 _EN_TABLE_CAP_PREFIX_RE = re.compile(
@@ -514,7 +519,10 @@ def _classify_paragraph(
     para: str,
     part_stem: str,
     para_idx: int,
-    structure_hint: dict[str, Any] | None,
+    structure_hint: dict[str, Any] | None = None,
+    *,
+    en_para: str = "",
+    allow_bare_footnote: bool = True,
 ) -> list[Block]:
     """Turn a normalized translated paragraph into typed IR blocks."""
     asset_m = ASSET_STANDALONE_RE.match(para.strip())
@@ -579,10 +587,15 @@ def _classify_paragraph(
                 return [Block(kind="footnote", text=ftxt, footnote_num=fnum,
                               part_stem=part_stem, para_index=para_idx)]
 
-    fn_m = FOOTNOTE_JA.match(para.strip())
+    fn_m = EXPLICIT_FOOTNOTE_JA.match(para.strip())
     if fn_m:
         return [Block(kind="footnote", text=fn_m.group(2).strip(), footnote_num=fn_m.group(1),
                       part_stem=part_stem, para_index=para_idx)]
+    if structure_hint is None and allow_bare_footnote:
+        bare_fn = BARE_FOOTNOTE_JA.match(para.strip())
+        if bare_fn and not _EN_SUBJECT_CITATION_RE.match(en_para.strip()):
+            return [Block(kind="footnote", text=bare_fn.group(2).strip(), footnote_num=bare_fn.group(1),
+                          part_stem=part_stem, para_index=para_idx)]
 
     md_h = re.match(r"^(#{1,4})\s+(.+)$", para.strip())
     if md_h and "\n" not in para.strip():
@@ -667,6 +680,7 @@ def abbreviation_entries(root: Path) -> list[tuple[str, str]]:
         if not isinstance(item, dict) or not item.get("en"):
             continue
         en = str(item["en"]).strip()
+        orig_en = en
         if not (is_acronym(en) or any(item.get(k) for k in ("abbr", "label_ja", "expansion_en"))
                 or re.search(r"\([A-Z]{2,8}s?\)", en)):
             continue
@@ -674,7 +688,7 @@ def abbreviation_entries(root: Path) -> list[tuple[str, str]]:
         expansion = _first_text(item, "expansion_en")
         if expansion and expansion.lower() != en.lower():
             en = f"{en} ({expansion})"
-        if ja and ja.strip().lower() != en.lower():
+        if ja and ja.strip().lower() not in (orig_en.lower(), en.lower()):
             rows.setdefault(en, ja)
     return sorted(rows.items(), key=lambda kv: kv[0].lower())
 
@@ -845,12 +859,21 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
 
     struct_path = track("meta/structure.json")
     structure_map: dict[str, dict[str, Any]] = {}
+    has_v2_structure = False
     if struct_path.is_file():
         sraw = _load_json(struct_path)
         if isinstance(sraw, dict):
+            has_v2_structure = sraw.get("version") == 2 and isinstance(sraw.get("paragraphs"), dict)
             structure_map = sraw.get("paragraphs", sraw)
 
     verbatim_stems = set(page_map.get("verbatim_parts", [])) if isinstance(page_map, dict) else set()
+    has_numbered_refs = False
+    for r_cand in sorted((root / "sections").glob("*.txt")) if (root / "sections").is_dir() else []:
+        if is_reference_stem(r_cand.stem, verbatim_stems):
+            r_txt = r_cand.read_text(encoding="utf-8-sig", errors="replace")
+            if re.search(r"(?m)^\s*\[1\]\s+\S", r_txt):
+                has_numbered_refs = True
+                break
     children = page_map.get("children", []) if isinstance(page_map, dict) else []
     all_ja_stems = {p.name.removesuffix(".ja.txt") for p in (root / "ja/parts").glob("*.ja.txt")} if (root / "ja/parts").is_dir() else set()
     unreferenced_parts: list[str] = []
@@ -902,9 +925,15 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
                 try:
                     mdata = _load_json(meta_p)
                     b_name = str(mdata.get("backend") or "").strip()
+                    orig_b = str(mdata.get("original_backend") or "").strip()
                     m_name = str(mdata.get("model") or "").strip()
+                    orig_m = str(mdata.get("original_model") or "").strip()
+                    if orig_b and orig_b != "verbatim":
+                        observed_backends.append(orig_b)
                     if b_name and b_name != "verbatim":
                         observed_backends.append(b_name)
+                    if orig_m:
+                        observed_models.append(orig_m)
                     if m_name:
                         observed_models.append(m_name)
                     has_v2_meta = has_v2_meta or mdata.get("version") == 2
@@ -925,6 +954,14 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
 
             norm_text = _absorb_legacy_math(raw_text, equations, inline_math, im_reverse)
             paras = _split_paragraphs_and_markers(norm_text)
+            en_sec_path = root / "sections" / f"{stem}.txt"
+            en_paras = (
+                _split_paragraphs_and_markers(en_sec_path.read_text(encoding="utf-8-sig", errors="replace"))
+                if en_sec_path.is_file()
+                else []
+            )
+            en_aligned = len(en_paras) == len(paras)
+            allow_bare_fn = not (has_v2_structure and has_numbered_refs)
 
             # Detect shifted structure.json theorem hints in this stem before classifying
             stem_shifted = False
@@ -953,7 +990,10 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
                     hint = None
                 elif stem_shifted and hint and hint.get("kind") == "heading":
                     hint = None
-                classified = _classify_paragraph(p, stem, idx, hint)
+                en_p = en_paras[idx - 1] if en_aligned else ""
+                classified = _classify_paragraph(
+                    p, stem, idx, hint, en_para=en_p, allow_bare_footnote=allow_bare_fn
+                )
                 for blk in classified:
                     if blk.kind == "footnote" and blk.footnote_num:
                         footnotes[blk.footnote_num] = blk.text
@@ -1181,8 +1221,14 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
         math_trust = "verified"
     elif is_tex_source(root) and not has_unconverted_tokens(root):
         math_trust = "tex_source"
+    elif (root / "meta/math_audit.json").is_file():
+        try:
+            m_audit = _load_json(root / "meta/math_audit.json")
+            math_trust = "failed" if m_audit.get("passed") is False else "stale"
+        except Exception:
+            math_trust = "stale"
     else:
-        math_trust = "stale" if (root / "meta/math_audit.json").is_file() else "unverified"
+        math_trust = "unverified"
 
     return PaperDocument(
         paper_id=paper_id,

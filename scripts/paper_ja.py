@@ -36,6 +36,25 @@ def update_vault_index(vault_papers_dir: Path):
     return _update_vault_index(vault_papers_dir)
 
 
+def _load_prior_provenance(meta_path: Path, raw_exists: bool = False) -> dict:
+    extra: dict = {}
+    if meta_path.is_file():
+        try:
+            prev = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+            if isinstance(prev, dict):
+                ob = prev.get("original_backend") or (prev.get("backend") if prev.get("backend") not in (None, "", "manual", "verbatim") else None)
+                om = prev.get("original_model") or (prev.get("model") if prev.get("model") not in (None, "", "manual", "verbatim") else None)
+                if ob:
+                    extra["original_backend"] = str(ob)
+                if om:
+                    extra["original_model"] = str(om)
+        except (OSError, ValueError):
+            pass
+    if "original_backend" not in extra and raw_exists:
+        extra["original_backend"] = "plamo"
+    return extra
+
+
 def cmd_adopt(paper_dir: Path, stem: str, reason: str) -> dict:
     """Adopt a manually edited translation file (`ja/parts/<stem>.ja.txt` or `rebuild/tables-ja/table-<k>.tsv`) after parity checks."""
     from verify_v2 import PLACEHOLDER_RE, _split_paras
@@ -65,11 +84,14 @@ def cmd_adopt(paper_dir: Path, stem: str, reason: str) -> dict:
                 if Counter(PLACEHOLDER_RE.findall(ce)) != Counter(PLACEHOLDER_RE.findall(cj)):
                     raise ValueError(f"Table placeholder mismatch for {tname} r{ri}c{ci}")
         meta_path = Path(str(ja_tsv) + ".meta.json")
+        raw_tsv = paper_dir / "rebuild/tables-ja/raw" / tname
+        prior_prov = _load_prior_provenance(meta_path, raw_exists=raw_tsv.is_file())
         meta = {
             "version": 2,
             "backend": "manual",
             "model": "manual",
             "result": "manual",
+            **prior_prov,
             "reason": reason.strip(),
             "date": str(date.today()),
             "source_hash": sha256_text(en_tsv.read_text(encoding="utf-8-sig")),
@@ -94,11 +116,20 @@ def cmd_adopt(paper_dir: Path, stem: str, reason: str) -> dict:
     if en_ph != ja_ph:
         raise ValueError(f"Placeholder mismatch for {clean_stem}: EN={dict(en_ph)} vs JA={dict(ja_ph)}")
     meta_path = Path(str(ja_path) + ".meta.json")
+    raw_ja_path = paper_dir / "ja/raw" / f"{clean_stem}.raw.ja.txt"
+    prior_prov = _load_prior_provenance(meta_path, raw_exists=raw_ja_path.is_file())
+    edited_paras: list[int] = list(range(1, len(ja_p) + 1))
+    if raw_ja_path.is_file():
+        raw_p = _split_paras(raw_ja_path.read_text(encoding="utf-8-sig"))
+        if len(raw_p) == len(ja_p):
+            edited_paras = [idx for idx, (rp, jp) in enumerate(zip(raw_p, ja_p), 1) if rp != jp]
     meta = {
         "version": 2,
         "backend": "manual",
         "model": "manual",
         "result": "manual",
+        **prior_prov,
+        "edited_paragraphs": edited_paras,
         "reason": reason.strip(),
         "date": str(date.today()),
         "source_hash": sha256_text(en_txt),

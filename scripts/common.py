@@ -96,6 +96,9 @@ def run_utf8(cmd: list[str], *, stdin: str | None = None, cwd: Path | None = Non
     if "/" not in cmd[0] and "\\" not in cmd[0]:
         cmd[0] = shutil.which(cmd[0]) or cmd[0]  # resolves `.cmd` / `.exe` on Windows
     child_env = dict(os.environ if env is None else env)
+    for nested_var in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
+        if env is None or nested_var not in env:
+            child_env.pop(nested_var, None)
     child_env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     return subprocess.run(cmd, input=stdin if stdin is not None else "", capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=timeout, cwd=cwd, env=child_env)
