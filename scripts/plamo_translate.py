@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import signal
@@ -414,7 +415,8 @@ class PlamoApiClient:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         opener = urllib.request.build_opener(_NoRedirect)
         t0 = time.time()
-        for attempt in range(5):
+        max_attempts = 7
+        for attempt in range(max_attempts):
             req = urllib.request.Request(self.url, data=body, headers={"Content-Type": "application/json"}, method="POST")
             req.add_unredirected_header("Authorization", f"Bearer {self._key}")
             try:
@@ -422,16 +424,25 @@ class PlamoApiClient:
                     data = json.load(resp)
                 break
             except urllib.error.HTTPError as exc:
-                if (exc.code == 429 or 500 <= exc.code < 600) and attempt < 4:
-                    time.sleep(2 ** (attempt + 1))
+                if (exc.code == 429 or 500 <= exc.code < 600) and attempt < max_attempts - 1:
+                    retry_after = None
+                    if exc.headers is not None:
+                        ra_raw = exc.headers.get("Retry-After")
+                        if ra_raw:
+                            try:
+                                retry_after = min(60.0, max(1.0, float(ra_raw)))
+                            except ValueError:
+                                retry_after = None
+                    base_wait = retry_after if retry_after is not None else min(32.0, float(2 ** (attempt + 1)))
+                    time.sleep(base_wait + random.uniform(0.2, 1.2))
                     continue
                 if self.model_id == DEFAULT_API_MODEL and _trial_has_ended(exc):
                     raise RuntimeError(TRIAL_ENDED_MESSAGE) from None
                 # Server bodies are deliberately not echoed (they may reflect request headers).
                 raise RuntimeError(f"PLaMo API request failed: HTTP {exc.code}") from None
             except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:  # dropped connection
-                if attempt < 4:
-                    time.sleep(2 ** (attempt + 1))
+                if attempt < max_attempts - 1:
+                    time.sleep(min(32.0, float(2 ** (attempt + 1))) + random.uniform(0.2, 1.0))
                     continue
                 raise RuntimeError(f"PLaMo API request failed: {type(exc).__name__}") from None
         self.calls.append(_call_record(data, time.time() - t0))
@@ -646,6 +657,32 @@ def _is_manual_reference_meta(meta: dict) -> bool:
     )
 
 
+def _ensure_v2_or_retranslate(output_path: Path, meta_path: Path, retranslate: bool) -> dict | None:
+    """Validate that an existing non-empty output file has readable v2/manual metadata when `retranslate=False`."""
+    if not output_path.is_file() or not output_path.read_text(encoding="utf-8-sig").strip():
+        return None
+    if not meta_path.is_file():
+        if not retranslate:
+            raise RuntimeError(
+                f"Refusing to overwrite existing translation without v2 metadata: {output_path}. "
+                "Pass --retranslate to back up and retranslate."
+            )
+        return None
+    try:
+        meta = _read_meta_json(meta_path)
+    except RuntimeError:
+        if not retranslate:
+            raise
+        return None
+    if meta.get("result") != "manual" and meta.get("reason") != "manual" and meta.get("version") != 2:
+        if not retranslate:
+            raise RuntimeError(
+                f"Refusing to overwrite audited v1 translation: {output_path} (backend={meta.get('backend')}). "
+                "Pass --retranslate to back up and retranslate with PLaMo."
+            )
+    return meta
+
+
 def _check_existing_protection(output_path: Path, meta_path: Path, input_hash: str, retranslate: bool,
                                legacy_inputs: tuple | None = None) -> str | None:
     """Protect legacy/manual translations unless `retranslate=True` (fixes C1 & M5).
@@ -659,20 +696,8 @@ def _check_existing_protection(output_path: Path, meta_path: Path, input_hash: s
     if not current_text.strip():
         return None
 
-    if not meta_path.is_file():
-        if not retranslate:
-            raise RuntimeError(
-                f"Refusing to overwrite existing translation without v2 metadata: {output_path}. "
-                "Pass --retranslate to back up and retranslate."
-            )
-        _backup_existing_output(output_path, is_manual_edit=True)
-        return None
-
-    try:
-        meta = _read_meta_json(meta_path)
-    except RuntimeError:
-        if not retranslate:
-            raise
+    meta = _ensure_v2_or_retranslate(output_path, meta_path, retranslate)
+    if meta is None:
         _backup_existing_output(output_path, is_manual_edit=True)
         return None
 
@@ -683,11 +708,6 @@ def _check_existing_protection(output_path: Path, meta_path: Path, input_hash: s
         return None
 
     if meta.get("version") != 2:
-        if not retranslate:
-            raise RuntimeError(
-                f"Refusing to overwrite audited v1 translation: {output_path} (backend={meta.get('backend')}). "
-                "Pass --retranslate to back up and retranslate with PLaMo."
-            )
         _backup_existing_output(output_path, is_manual_edit=True)
         return None
 
@@ -992,6 +1012,44 @@ def _translate_math_cell_fallback(server, raw: str, spans: list[str], glossary_e
     return " ".join(p.strip() for p in pieces if p.strip())
 
 
+class _SharedCellCache:
+    """Thread-safe cross-table cell cache with in-flight deduplication so parallel tables translate identical labels once."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._values: dict[str, str] = {}
+        self._inflight: dict[str, threading.Event] = {}
+
+    def get_or_compute(self, key: str, compute_fn) -> tuple[str, bool]:
+        """Return `(value, computed_here)`."""
+        while True:
+            with self._lock:
+                if key in self._values:
+                    return self._values[key], False
+                ev = self._inflight.get(key)
+                if ev is None:
+                    ev = threading.Event()
+                    self._inflight[key] = ev
+                    owner = True
+                else:
+                    owner = False
+            if not owner:
+                ev.wait()
+                continue
+            try:
+                val = compute_fn()
+            except BaseException:
+                with self._lock:
+                    self._inflight.pop(key, None)
+                    ev.set()
+                raise
+            with self._lock:
+                self._values[key] = val
+                self._inflight.pop(key, None)
+                ev.set()
+            return val, True
+
+
 def translate_tsv_table(
     server: PlamoServerManager,
     en_tsv_path: Path,
@@ -1001,6 +1059,7 @@ def translate_tsv_table(
     table_context: str = "",
     retranslate: bool = False,
     source_typos: list[dict] | None = None,
+    shared_cell_cache: _SharedCellCache | None = None,
 ) -> dict:
     en_raw_text = en_tsv_path.read_text(encoding="utf-8-sig")
     typos = source_typos or []
@@ -1020,8 +1079,10 @@ def translate_tsv_table(
         return {"table": en_tsv_path.name, "status": "empty"}
 
     header_preview = " | ".join(en_rows[0])
-    ctx = (table_context + "\n" if table_context else "") + f"Table columns: {header_preview}"
-    cell_cache: dict[str, str] = {}
+    ctx = table_context if shared_cell_cache is not None else (
+        (table_context + "\n" if table_context else "") + f"Table columns: {header_preview}"
+    )
+    cell_cache = shared_cell_cache if shared_cell_cache is not None else _SharedCellCache()
     ja_rows: list[list[str]] = []
     translated_cells = 0
     numeric_warnings: dict[str, dict] = {}
@@ -1056,40 +1117,51 @@ def translate_tsv_table(
                 cand = exact_glossary[low]
             elif low in COMMON_HEADERS:
                 cand = COMMON_HEADERS[low]
-            elif raw in cell_cache:
-                cand = cell_cache[raw]
             else:
-                # Protect inline $...$ formulas with math-like tokens before sending to PLaMo
-                math_occ: list[tuple[str, str]] = []
-                m_idx = 0
-                c_pref = "cellm"
-                while f"{c_pref}_" in raw:
-                    c_pref += "x"
+                def _compute_cell(raw_cell: str = raw) -> tuple[str, int]:
+                    # Protect inline $...$ formulas with math-like tokens before sending to PLaMo
+                    math_occ: list[tuple[str, str]] = []
+                    m_idx = 0
+                    c_pref = "cellm"
+                    while f"{c_pref}_" in raw_cell:
+                        c_pref += "x"
 
-                def _mask_math(m: re.Match) -> str:
-                    nonlocal m_idx
-                    m_idx += 1
-                    tok = f"{c_pref}_{m_idx:02d}"
-                    math_occ.append((tok, m.group(0)))
-                    return tok
+                    def _mask_math(m: re.Match) -> str:
+                        nonlocal m_idx
+                        m_idx += 1
+                        tok = f"{c_pref}_{m_idx:02d}"
+                        math_occ.append((tok, m.group(0)))
+                        return tok
 
-                masked_raw, n_typos = apply_source_typos(sub_cell_math_spans(raw, _mask_math), typos)
-                typo_count += n_typos
-                g_lines = _matched_glossary_lines(glossary_entries, masked_raw) + [
-                    f"glossary={tok} => {tok}" for tok, _ in math_occ
-                ]
-                cand_raw, _ = server.translate_raw(masked_raw, glossary_lines=g_lines, context_text=ctx, form="plain")
-                cand = cand_raw.replace("\t", " ").replace("\n", " ").strip().rstrip("。")
-                if raw.endswith(".") and not cand.endswith(("。", ".")):
-                    cand += "。"
-                if math_occ:
-                    if all(cand.count(tok) == 1 for tok, _ in math_occ):
-                        for tok, orig_m in math_occ:
-                            cand = cand.replace(tok, orig_m, 1)
-                    else:
-                        cand = _translate_math_cell_fallback(server, raw, [m for _, m in math_occ], glossary_entries, ctx)
-                cell_cache[raw] = cand
-                translated_cells += 1
+                    masked_raw, n_typos = apply_source_typos(sub_cell_math_spans(raw_cell, _mask_math), typos)
+                    g_lines = _matched_glossary_lines(glossary_entries, masked_raw) + [
+                        f"glossary={tok} => {tok}" for tok, _ in math_occ
+                    ]
+                    cand_raw, _ = server.translate_raw(masked_raw, glossary_lines=g_lines, context_text=ctx, form="plain")
+                    out_cand = cand_raw.replace("\t", " ").replace("\n", " ").strip().rstrip("。")
+                    if raw_cell.endswith(".") and not out_cand.endswith(("。", ".")):
+                        out_cand += "。"
+                    if math_occ:
+                        if all(out_cand.count(tok) == 1 for tok, _ in math_occ):
+                            for tok, orig_m in math_occ:
+                                out_cand = out_cand.replace(tok, orig_m, 1)
+                        else:
+                            out_cand = _translate_math_cell_fallback(
+                                server, raw_cell, [m for _, m in math_occ], glossary_entries, ctx
+                            )
+                    return out_cand, n_typos
+
+                holder: dict[str, int] = {"typos": 0}
+
+                def _compute_val() -> str:
+                    val, n_t = _compute_cell()
+                    holder["typos"] = n_t
+                    return val
+
+                cand, computed_here = cell_cache.get_or_compute(raw, _compute_val)
+                if computed_here:
+                    typo_count += holder["typos"]
+                    translated_cells += 1
 
             en_prose_only = strip_cell_math_spans(PLACEHOLDER_RE.sub("", raw))
             ja_prose_only = strip_cell_math_spans(PLACEHOLDER_RE.sub("", cand))
@@ -1223,34 +1295,11 @@ def translate_paper(
             if is_reference_stem(src.stem, verbatim):
                 if out.is_file() and out.read_text(encoding="utf-8-sig").strip() and meta_p.is_file():
                     _read_meta_json(meta_p)
-                continue
-            if out.is_file() and out.read_text(encoding="utf-8-sig").strip():
-                if not meta_p.is_file():
-                    raise RuntimeError(
-                        f"Refusing to overwrite existing translation without v2 metadata: {out}. "
-                        "Pass --retranslate to back up and retranslate."
-                    )
-                m = _read_meta_json(meta_p)
-                if m.get("result") != "manual" and m.get("reason") != "manual" and m.get("version") != 2:
-                    raise RuntimeError(
-                        f"Refusing to overwrite audited v1 translation: {out} (backend={m.get('backend')}). "
-                        "Pass --retranslate to back up and retranslate with PLaMo."
-                    )
+            else:
+                _ensure_v2_or_retranslate(out, meta_p, retranslate=False)
         for en_tsv in list_table_tsvs(root / "rebuild/tables"):
             ja_tsv = root / "rebuild/tables-ja" / en_tsv.name
-            meta_p = Path(str(ja_tsv) + ".meta.json")
-            if ja_tsv.is_file() and ja_tsv.read_text(encoding="utf-8-sig").strip():
-                if not meta_p.is_file():
-                    raise RuntimeError(
-                        f"Refusing to overwrite existing translation without v2 metadata: {ja_tsv}. "
-                        "Pass --retranslate to back up and retranslate."
-                    )
-                m = _read_meta_json(meta_p)
-                if m.get("result") != "manual" and m.get("reason") != "manual" and m.get("version") != 2:
-                    raise RuntimeError(
-                        f"Refusing to overwrite audited v1 translation: {ja_tsv} (backend={m.get('backend')}). "
-                        "Pass --retranslate to back up and retranslate with PLaMo."
-                    )
+            _ensure_v2_or_retranslate(ja_tsv, Path(str(ja_tsv) + ".meta.json"), retranslate=False)
 
     with make_backend(backend, prefer_size=prefer_size, gguf=gguf, api_model=api_model) as server:
         is_api = server.backend_kind == "official_api"
@@ -1312,6 +1361,7 @@ def translate_paper(
                 source_typos=source_typos,
             ))
 
+        shared_table_cache = _SharedCellCache()
         for en_tsv in list_table_tsvs(root / "rebuild/tables"):
             table_tasks.append(functools.partial(
                 translate_tsv_table,
@@ -1323,6 +1373,7 @@ def translate_paper(
                 table_context=context_text[:500],
                 retranslate=retranslate,
                 source_typos=source_typos,
+                shared_cell_cache=shared_table_cache,
             ))
 
         reports = _run_ordered(section_tasks + table_tasks, workers)

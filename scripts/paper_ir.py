@@ -244,6 +244,29 @@ def normalize_caption_label(text: str) -> str:
     return text
 
 
+def _heading_number_and_level(title: str) -> tuple[str, int]:
+    """Extract normalized section/appendix number token (e.g. '4.2', 'A', 'I') and heading level (2..4)."""
+    s = re.sub(r"^§+\s*", "", title.strip())
+    hm = HEADING_NUM_JA.match(s)
+    if hm:
+        if hm.group(1):
+            return hm.group(1), 2
+        if hm.group(2):
+            num_str = hm.group(2)
+            dots = num_str.count(".")
+            return num_str, (2 if dots == 0 else (3 if dots == 1 else 4))
+        if hm.group(3):
+            return hm.group(3), 2
+        if hm.group(4):
+            return f"app:{hm.group(4)}", 2
+    m_num = re.match(r"^((?:\d+(?:\.\d+)*)|(?:[A-Z]\.\d+(?:\.\d+)*))(?:\b|[.．:：\s])", s)
+    if m_num:
+        num_str = m_num.group(1)
+        dots = num_str.count(".")
+        return num_str, (2 if dots == 0 else (3 if dots == 1 else 4))
+    return "", 2
+
+
 def _norm_thm_label(s: str) -> str:
     cleaned = re.sub(r"[\s　]+", "", s.replace("．", ".").strip()).rstrip(".:：")
     return re.sub(r"^(?:注釈|備考)", "注", cleaned)
@@ -1083,9 +1106,17 @@ def load_paper_document(paper_root: Path) -> PaperDocument:
                     abstract_blocks.append(blk)
 
         if body_candidates:
-            has_leading_heading = any(b.kind == "heading" and b.level == 2 for b in body_candidates[:2])
+            g_num, g_lvl = _heading_number_and_level(group_title) if group_title else ("", 2)
+            has_leading_heading = any(
+                b.kind == "heading"
+                and (
+                    b.level <= g_lvl
+                    or (g_num and _heading_number_and_level(b.text)[0] == g_num)
+                )
+                for b in body_candidates[:2]
+            )
             if not has_leading_heading and group_title and group_title not in ("表題・要旨", paper_id):
-                body_blocks.append(Block(kind="heading", text=group_title, level=2, part_stem=body_candidates[0].part_stem, para_index=0))
+                body_blocks.append(Block(kind="heading", text=group_title, level=g_lvl, part_stem=body_candidates[0].part_stem, para_index=0))
             body_blocks.extend(body_candidates)
 
     # Check missing assets (fixes C6/C7: never silently drop missing figures/tables)

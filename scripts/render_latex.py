@@ -111,7 +111,7 @@ PROSE_MATH_SYMBOLS = {
     "▷": r"$\smwhtlozenge$",
     "◊": r"$\mdlgwhtlozenge$",
     "✓": r"[check]",
-    "−": "-",
+    "−": r"$-$",
 }
 SPECIAL_OR_SYM_RE = re.compile(
     "[" + re.escape("".join(LATEX_SPECIAL.keys()) + "".join(PROSE_MATH_SYMBOLS.keys())) + "]"
@@ -671,7 +671,11 @@ def inject_latex_text(
         seg_tex = escape_latex_prose(piece, punctuation=punctuation)
         if in_heading and "$" in seg_tex:
             # Protect any `$math$` emitted by PROSE_MATH_SYMBOLS inside headings from hyperref bookmark expansion
-            seg_tex = re.sub(r"\$([^$]+)\$", lambda m: rf"\texorpdfstring{{${m.group(1)}$}}{{}}", seg_tex)
+            seg_tex = re.sub(
+                r"\$([^$]+)\$",
+                lambda m: rf"\texorpdfstring{{${m.group(1)}$}}{{{'-' if m.group(1).strip() == '-' else ''}}}",
+                seg_tex,
+            )
         out.append(seg_tex)
     return "".join(out)
 
@@ -776,9 +780,11 @@ def _render_latex_table(table: TableData, doc: PaperDocument, two_column: bool, 
                 x_spec = "".join(r">{\raggedright\arraybackslash}X" if w else "l" for w in wide)
         else:
             x_spec = r">{\raggedright\arraybackslash}X" + r">{\centering\arraybackslash}X" * (ncol - 1)
+        lines.append("\\begin{adjustbox}{max totalheight=0.82\\textheight}")
+        lines.append("\\begin{minipage}{\\linewidth}")
         lines.append(f"\\begin{{tabularx}}{{\\linewidth}}{{{x_spec}}}")
     else:
-        lines.append("\\begin{adjustbox}{max width=\\linewidth}")
+        lines.append("\\begin{adjustbox}{max size={\\linewidth}{0.82\\textheight}}")
         lines.append(f"\\begin{{tabular}}{{{col_spec}}}")
 
     lines.append("\\toprule")
@@ -792,6 +798,8 @@ def _render_latex_table(table: TableData, doc: PaperDocument, two_column: bool, 
 
     if use_tabularx:
         lines.append("\\end{tabularx}")
+        lines.append("\\end{minipage}")
+        lines.append("\\end{adjustbox}")
     else:
         lines.append("\\end{tabular}")
         lines.append("\\end{adjustbox}")
@@ -1222,7 +1230,7 @@ def compile_latex_bundle(
                 errors.append(ln)
             elif "Missing character: There is no " in ln:
                 missing_chars.append(ln.strip())
-            elif "Overfull \\hbox" in ln:
+            elif "Overfull \\hbox" in ln or "Overfull \\vbox" in ln:
                 overfull += 1
             elif "Reference `" in ln and " undefined " in ln:
                 undef_refs += 1

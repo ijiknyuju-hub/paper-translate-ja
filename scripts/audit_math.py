@@ -165,16 +165,56 @@ class PageFinder:
         self.blocks = [(b["page"], _norm(ANY_TOKEN.sub("", b.get("text", "")))) for b in blocks]
 
     def find(self, left: str, right: str, whole: str = "") -> int | None:
-        keys = []
+        page, _ = self.find_with_hint(left, right, whole, near_page=None, allow_fallback=False)
+        return page
+
+    def find_with_hint(
+        self,
+        left: str,
+        right: str,
+        whole: str = "",
+        near_page: int | None = None,
+        *,
+        allow_fallback: bool = True,
+    ) -> tuple[int | None, list[int]]:
+        keys: list[str] = []
         for n in (50, 35, 24, 16, 12):
             keys += [k for k in (_norm(left)[-n:], _norm(right)[:n]) if len(k) >= min(n, 12)]
         chunks = sorted((_norm(c) for c in ANY_TOKEN.split(whole)), key=len, reverse=True)
         keys += [c[i:i + 30] for c in chunks[:3] if len(c) >= 20 for i in (0, max(0, len(c) // 2 - 15))]
-        for key in keys:
-            hits = [p for p, t in self.blocks if key in t] or [p for p, t in self.pages.items() if key in t]
-            if len(set(hits)) == 1:
-                return hits[0]
-        return None
+        keys += [c[:30] for c in chunks[:3] if 12 <= len(c) < 20]
+        narrowest_multi: list[int] | None = None
+        multi_list: list[list[int]] = []
+        for key in dict.fromkeys(keys):
+            hits = sorted({p for p, t in self.blocks if key in t} or {p for p, t in self.pages.items() if key in t})
+            if len(hits) == 1:
+                return hits[0], []
+            if len(hits) > 1:
+                multi_list.append(hits)
+                if narrowest_multi is None or len(hits) < len(narrowest_multi):
+                    narrowest_multi = hits
+        if not allow_fallback:
+            return None, []
+        if near_page is not None:
+            for hits in multi_list:
+                close = [p for p in hits if abs(p - near_page) <= 2]
+                if close:
+                    best = min(close, key=lambda p: (abs(p - near_page), p))
+                    return best, [p for p in hits if p != best]
+            local_pages = [p for p in (near_page - 1, near_page, near_page + 1) if p in self.pages]
+            short_keys = [
+                k for n in (10, 7, 5)
+                for k in (_norm(left)[-n:], _norm(right)[:n], *(_norm(c)[:n] for c in ANY_TOKEN.split(whole)))
+                if len(k) >= 5
+            ]
+            for sk in dict.fromkeys(short_keys):
+                lhits = [p for p in local_pages if sk in self.pages[p]]
+                if len(lhits) == 1:
+                    return lhits[0], [p for p in (narrowest_multi or []) if p != lhits[0]]
+            return near_page, [p for p in (narrowest_multi or []) if p != near_page]
+        if narrowest_multi and len(narrowest_multi) <= 4:
+            return narrowest_multi[0], narrowest_multi[1:]
+        return None, []
 
 
 def _context(text: str, start: int, end: int, latex: dict[str, str]) -> str:
@@ -270,33 +310,59 @@ def collect_items(paper_dir: Path, doc) -> dict:
     eq_uses: dict[str, dict] = {}
     table_pages: dict[str, int | None] = {}
     unlocated: list[str] = []
-    for stem in stems:
-        paras = _paras(paper_dir / "sections" / f"{stem}.txt")
+    flat_paras: list[tuple[str, int, str]] = [
+        (stem, p_i, para)
+        for stem in stems
+        for p_i, para in enumerate(_paras(paper_dir / "sections" / f"{stem}.txt"))
+    ]
+    direct_pages: list[int | None] = [finder.find("", "", para) for _, _, para in flat_paras]
 
-        def near(i: int) -> int | None:  # page of the closest paragraph with findable prose
-            for j in (i + s * d for d in range(1, 8) for s in (-1, 1)):
-                if 0 <= j < len(paras) and (hit := finder.find("", "", paras[j])):
-                    return hit
-            return None
+    def near_global(g_idx: int) -> tuple[int | None, list[int]]:
+        """Closest anchored paragraph page across stem boundaries, plus bracketed pages across a page break."""
+        prev_p = next((direct_pages[j] for j in range(g_idx - 1, max(-1, g_idx - 31), -1) if direct_pages[j] is not None), None)
+        next_p = next((direct_pages[j] for j in range(g_idx + 1, min(len(flat_paras), g_idx + 31)) if direct_pages[j] is not None), None)
+        near_hit: int | None = None
+        for d in range(1, 31):
+            for s in (-1, 1):
+                j = g_idx + s * d
+                if 0 <= j < len(flat_paras) and direct_pages[j] is not None:
+                    near_hit = direct_pages[j]
+                    break
+            if near_hit is not None:
+                break
+        span: list[int] = []
+        if prev_p is not None and next_p is not None and 0 < abs(next_p - prev_p) <= 3:
+            lo, hi = min(prev_p, next_p), max(prev_p, next_p)
+            span = [p for p in range(lo, hi + 1) if p != near_hit]
+        return near_hit, span
 
-        for p_i, para in enumerate(paras):
-            for t_key in re.findall(r"⟦TABLE:([A-Za-z0-9._-]+)⟧", para):
-                table_pages[t_key] = near(p_i)
-            for m in re.finditer(r"⟦(IM|EQ):([A-Za-z0-9._-]+)⟧", para):
-                left = ANY_TOKEN.split(para[: m.start()])[-1]
-                right = ANY_TOKEN.split(para[m.end():])[0]
-                page = finder.find(left, right, para)
-                if page is None and not _norm(ANY_TOKEN.sub("", para)):
-                    page = near(p_i)  # a formula standing alone, e.g. inside an algorithm
-                occ = {"stem": stem, "para": p_i, "page": page, "context": _context(para, m.start(), m.end(), inline)}
-                if m.group(1) == "IM":
-                    if m.group(2) not in inline:
-                        unlocated.append(f"IM:{m.group(2)}")
-                    uses[m.group(2)].append(occ)
-                else:
-                    if m.group(2) not in equations:
-                        unlocated.append(f"EQ:{m.group(2)}")
-                    eq_uses.setdefault(m.group(2), occ)
+    for g_idx, (stem, p_i, para) in enumerate(flat_paras):
+        if direct_pages[g_idx] is not None:
+            near_p, span_hint = direct_pages[g_idx], []
+        else:
+            near_p, span_hint = near_global(g_idx)
+        for t_key in re.findall(r"⟦TABLE:([A-Za-z0-9._-]+)⟧", para):
+            table_pages[t_key] = near_p
+        for m in re.finditer(r"⟦(IM|EQ):([A-Za-z0-9._-]+)⟧", para):
+            left = ANY_TOKEN.split(para[: m.start()])[-1]
+            right = ANY_TOKEN.split(para[m.end():])[0]
+            page, near_hint = finder.find_with_hint(left, right, para, near_page=near_p)
+            merged_hint = sorted({p for p in (*near_hint, *span_hint) if p != page})
+            occ = {
+                "stem": stem,
+                "para": p_i,
+                "page": page,
+                "near_hint": merged_hint,
+                "context": _context(para, m.start(), m.end(), inline),
+            }
+            if m.group(1) == "IM":
+                if m.group(2) not in inline:
+                    unlocated.append(f"IM:{m.group(2)}")
+                uses[m.group(2)].append(occ)
+            else:
+                if m.group(2) not in equations:
+                    unlocated.append(f"EQ:{m.group(2)}")
+                eq_uses.setdefault(m.group(2), occ)
 
     unlocated = list(dict.fromkeys(unlocated))
     flags = census({**{f"EQ:{k}": v for k, v in equations.items()}, **{f"IM:{k}": v for k, v in inline.items()}})
@@ -340,7 +406,8 @@ def collect_items(paper_dir: Path, doc) -> dict:
         for occ in occs:  # hand-typed math and occurrences the extractor never saw
             if occ["page"] is not None and occ["page"] not in covered and (not cids or not covered or risky):
                 covered.add(occ["page"])
-                add("IM", key, latex, occ["page"], occ["context"])
+                extra_im = {"near_hint": occ["near_hint"]} if occ.get("near_hint") else {}
+                add("IM", key, latex, occ["page"], occ["context"], **extra_im)
         if not covered:
             unlocated.append(f"IM:{key}")
 
