@@ -322,7 +322,10 @@ See \citet{chen2024a} and \eqref{eq:c1}.
             )
             (pdir / "_scratch/draft/math-candidates.v2.json").write_text(
                 json.dumps({
-                    "c001": {"raw": "wp", "signature": "w:italic:base|p:italic:sub", "occurrences": [{"block": "b001", "page": 1}]},
+                    "c001": {"raw": "wp", "signature": "w:italic:base|p:italic:sub", "occurrences": [
+                        {"block": "b001", "page": 1},
+                        {"block": "b_deleted_table", "page": 1},
+                    ]},
                 }),
                 encoding="utf-8",
             )

@@ -391,9 +391,9 @@ def collect_items(paper_dir: Path, doc) -> dict:
             cids_by_latex[squash(value)].append(cid)
     def _occ_alive(cid: str, occ: dict) -> bool:
         b_id = occ.get("block")
-        if not b_id or b_id not in block_text:
+        if not block_text or not b_id:
             return True
-        return f"⟦MC:{cid}⟧" in block_text[b_id]
+        return b_id in block_text and f"⟦MC:{cid}⟧" in block_text[b_id]
 
     for key, latex in inline.items():
         occs = uses.get(key, [])
