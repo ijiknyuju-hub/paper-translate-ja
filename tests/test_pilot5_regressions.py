@@ -14,6 +14,9 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import audit_math  # noqa: E402
 import common  # noqa: E402
+import paper_ir  # noqa: E402
+import render_latex  # noqa: E402
+import render_obsidian  # noqa: E402
 import pymupdf as fitz  # noqa: E402
 
 
@@ -198,6 +201,59 @@ class Pilot5RegressionTests(unittest.TestCase):
                 json.loads(meta_p.read_text(encoding="utf-8"))["source_hash"],
                 common.sha256_text("Hello changed\n"),
             )
+
+    def test_front_matter_and_table_caret_footnotes_do_not_hijack_bracket_citations(self):
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td) / "p"
+            (pdir / "sections").mkdir(parents=True)
+            (pdir / "ja/parts").mkdir(parents=True)
+            (pdir / "meta").mkdir(parents=True)
+            (pdir / "rebuild/tables").mkdir(parents=True)
+            (pdir / "rebuild/tables-ja").mkdir(parents=True)
+            (pdir / "meta/page_map.json").write_text(
+                json.dumps({"hub": {"title": "サンプル題名[^3]"}}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            (pdir / "sections/00-front.txt").write_text(
+                "Sample Title[^3]\n\nAlice[^1] and Bob[^2]\n\nAbstract: We study coherent risk.\n\n"
+                "[^1] Univ A\n\n[^2] Univ B\n\n[^3] Grant note\n",
+                encoding="utf-8",
+            )
+            (pdir / "ja/parts/00-front.ja.txt").write_text(
+                "サンプル題名[^3]\n\nAlice[^1] および Bob[^2]\n\n要旨：コヒーレントリスクを研究する。\n\n"
+                "[^1] A大学\n\n[^2] B大学\n\n[^3] 助成注記\n",
+                encoding="utf-8",
+            )
+            (pdir / "sections/01-intro.txt").write_text(
+                "1. Introduction\n\nPrior works [1] and [2] and tC[3] show convexity.\n\n"
+                "Table 1: Parameters[^4]\n\n⟦TABLE:1⟧\n\n[^4] Table caption note\n\n[^5] Cell note\n",
+                encoding="utf-8",
+            )
+            (pdir / "ja/parts/01-intro.ja.txt").write_text(
+                "1. はじめに\n\n先行研究 [1] および [2] ならびに tC[3] は凸性を示す。\n\n"
+                "表1：パラメータ[^4]\n\n⟦TABLE:1⟧\n\n[^4] 表キャプション注記\n\n[^5] セル注記\n",
+                encoding="utf-8",
+            )
+            (pdir / "rebuild/tables/table-1.tsv").write_text("Item\tValue\nAlpha[^5]\t10\n", encoding="utf-8")
+            (pdir / "rebuild/tables-ja/table-1.tsv").write_text("項目\t値\nアルファ[^5]\t10\n", encoding="utf-8")
+            (pdir / "sections/99-references.txt").write_text("[1] Artzner (1999)\n\n[2] Pflug (2000)\n", encoding="utf-8")
+            (pdir / "ja/parts/99-references.ja.txt").write_text("[1] Artzner (1999)\n\n[2] Pflug (2000)\n", encoding="utf-8")
+
+            doc = paper_ir.load_paper_document(pdir)
+            tex = render_latex.render_latex_document(doc)
+            md = render_obsidian.render_obsidian_markdown(doc)
+            self.assertIn("先行研究 [1] および [2] ならびに tC[3] は凸性を示す", tex)
+            self.assertNotIn(r"\footnote[1]{A大学}", tex)
+            self.assertNotIn(r"\textasciicircum{}3", tex)
+            self.assertNotIn(r"\textasciicircum{}4", tex)
+            self.assertNotIn(r"\textasciicircum{}5", tex)
+            self.assertIn(r"\textsuperscript{[3]}", tex)
+            self.assertIn(r"\textsuperscript{[4]}", tex)
+            self.assertIn(r"\textsuperscript{[5]}", tex)
+            self.assertIn(r"\section{注記}", tex)
+            for n, txt in (("1", "A大学"), ("2", "B大学"), ("3", "助成注記"), ("4", "表キャプション注記"), ("5", "セル注記")):
+                self.assertIn(f"[^{n}]: {txt}", md)
+                self.assertNotIn(f"- **[{n}]**", md)
 
 
 if __name__ == "__main__":

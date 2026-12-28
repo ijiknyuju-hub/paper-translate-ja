@@ -22,7 +22,8 @@ import urllib.parse
 from arxiv_tex_ingest import collect_macros, expand_macros, strip_comments
 from common import atomic_write_text, cell_math_matches, sha256_text, sub_cell_math_spans
 from paper_ir import (EQ_RE, IM_RE, Block, PaperDocument, TableData, abbreviation_entries,
-                      strip_abstract_label, strip_theorem_label, unwrap_outer_multirow)
+                      collect_caret_footnote_nums, strip_abstract_label, strip_theorem_label,
+                      unwrap_outer_multirow)
 from render_latex import _is_continuation_after_eq, maybe_transpose_wide_table
 
 
@@ -601,11 +602,7 @@ def render_obsidian_markdown(
             lines.append(body + "\n")
         bi += 1
 
-    caret_fn_nums = {
-        m.group(1)
-        for b in (*doc.abstract_blocks, *visible_blocks)
-        for m in re.finditer(r"\[\^(\d{1,3})\]", b.text)
-    }
+    caret_fn_nums = collect_caret_footnote_nums(doc)
     all_fns = sorted(doc.footnotes.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 999)
     if all_fns:
         lines.append("## 脚注\n")

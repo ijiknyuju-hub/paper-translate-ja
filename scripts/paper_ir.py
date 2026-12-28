@@ -179,6 +179,26 @@ class PaperDocument:
     equation_row_tags: dict[str, list[str]] = field(default_factory=dict)
 
 
+_CARET_FN_RE = re.compile(r"\[\^(\d{1,3})\]")
+
+
+def collect_caret_footnote_nums(doc: PaperDocument) -> set[str]:
+    """All `[^n]` footnote numbers referenced anywhere in rendered prose, headers, captions, or table cells."""
+    texts: list[str] = [doc.title_ja]
+    for blk in (*doc.front_matter_blocks, *doc.abstract_blocks, *(b for b in doc.body_blocks if b.kind != "footnote")):
+        texts.append(blk.text)
+    for tbl in doc.tables.values():
+        if tbl.caption:
+            texts.append(tbl.caption)
+        for row in tbl.rows_ja:
+            for cell in row:
+                texts.append(strip_cell_math_spans(cell))
+    for fig in doc.figures.values():
+        if fig.caption:
+            texts.append(fig.caption)
+    return {m.group(1) for t in texts if t for m in _CARET_FN_RE.finditer(t)}
+
+
 def _split_top_level_rows(env_body: str) -> list[str]:
     """Split `align`/`gather` rows on `\\\\` outside nested `\\begin{...}...\\end{...}`."""
     rows: list[str] = []

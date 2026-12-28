@@ -29,8 +29,9 @@ import subprocess
 
 import platform_config
 from common import unsafe_tex
-from paper_ir import (EQ_RE, IM_RE, Block, PaperDocument, TableData, abbreviation_entries, strip_abstract_label,
-                      strip_theorem_label, unwrap_outer_multirow)
+from paper_ir import (EQ_RE, IM_RE, Block, PaperDocument, TableData, abbreviation_entries,
+                      collect_caret_footnote_nums, strip_abstract_label, strip_theorem_label,
+                      unwrap_outer_multirow)
 
 
 LATEX_SPECIAL = {
@@ -761,6 +762,18 @@ def _bold_cell(cell: str) -> str:
     return bolded
 
 
+def _replace_nonbody_fn_markers(rendered_tex: str, doc: PaperDocument, *, in_heading: bool = False) -> str:
+    """Turn `[^n]` markers inside floats, headings, or abstract boxes into `\\textsuperscript{[n]}`."""
+    def _sub(m: re.Match) -> str:
+        num = m.group(1)
+        if num not in doc.footnotes:
+            return m.group(0)
+        sup = rf"\textsuperscript{{[{num}]}}"
+        return rf"\texorpdfstring{{{sup}}}{{[{num}]}}" if in_heading else sup
+
+    return re.sub(r"\[(?:\^|\\textasciicircum\{\})(\d{1,3})\]", _sub, rendered_tex)
+
+
 def _render_latex_table(table: TableData, doc: PaperDocument, two_column: bool, punctuation: str = "academic") -> str:
     orig_rows = table.rows_ja
     if not orig_rows:
@@ -784,7 +797,9 @@ def _render_latex_table(table: TableData, doc: PaperDocument, two_column: bool, 
         "\\renewcommand{\\arraystretch}{1.18}",
     ]
     if table.caption:
-        cap = inject_latex_text(table.caption, doc, allow_display=False, punctuation=punctuation).strip()
+        cap = _replace_nonbody_fn_markers(
+            inject_latex_text(table.caption, doc, allow_display=False, punctuation=punctuation).strip(), doc
+        )
         lines.append(f"\\caption*{{{cap}}}")
     else:
         lines.append(f"\\caption*{{表 {escape_latex_prose(table.key, punctuation='ja')}}}")
@@ -809,7 +824,13 @@ def _render_latex_table(table: TableData, doc: PaperDocument, two_column: bool, 
     lines.append("\\toprule")
     for r_idx, row in enumerate(rows):
         padded = list(row) + [""] * (ncol - len(row))
-        cells = [_bold_cell(inject_latex_text(c.strip(), doc, allow_display=False, punctuation=punctuation).replace("\n", " ")) for c in padded]
+        cells = [
+            _replace_nonbody_fn_markers(
+                _bold_cell(inject_latex_text(c.strip(), doc, allow_display=False, punctuation=punctuation).replace("\n", " ")),
+                doc,
+            )
+            for c in padded
+        ]
         lines.append(" & ".join(cells) + r" \\")
         if r_idx == 0:
             lines.append("\\midrule")
@@ -940,7 +961,9 @@ def render_latex_document(
 \sloppy
 """
 
-    title_ja = inject_latex_text(doc.title_ja, doc, allow_display=False, punctuation=punctuation)
+    title_ja = _replace_nonbody_fn_markers(
+        inject_latex_text(doc.title_ja, doc, allow_display=False, punctuation=punctuation), doc
+    )
     title_en = escape_latex_prose(doc.title_en, western_quotes=True) if doc.title_en else ""
     authors_str = escape_latex_prose(doc.authors + (f" ({doc.year})" if doc.year else ""), western_quotes=True) if doc.authors else ""
     citation_str = escape_latex_prose(doc.citation, western_quotes=True) if doc.citation else ""
@@ -962,16 +985,6 @@ def render_latex_document(
         header_block.append(r"\vspace{0.4\baselineskip}{\small " + authors_str + r"\par}")
     header_block.append(r"\end{center}")
 
-    def _replace_nonbody_fn_markers(rendered_tex: str, *, in_heading: bool = False) -> str:
-        def _sub(m: re.Match) -> str:
-            num = m.group(1)
-            if num not in doc.footnotes:
-                return m.group(0)
-            sup = rf"\textsuperscript{{[{num}]}}"
-            return rf"\texorpdfstring{{{sup}}}{{[{num}]}}" if in_heading else sup
-
-        return re.sub(r"\[(?:\^|\\textasciicircum\{\})(\d{1,3})\]", _sub, rendered_tex)
-
     if doc.abstract_blocks:
         header_block.append(r"\vspace{0.3\baselineskip}\begin{center}")
         header_block.append(r"\begin{minipage}{0.92\linewidth}")
@@ -980,7 +993,9 @@ def render_latex_document(
         abs_texts = [b.text for b in doc.abstract_blocks if b.text.strip()]
         abs_texts[:1] = [strip_abstract_label(t) for t in abs_texts[:1]]
         abs_paras = [
-            _replace_nonbody_fn_markers(inject_latex_text(t, doc, allow_display=False, punctuation=punctuation).strip())
+            _replace_nonbody_fn_markers(
+                inject_latex_text(t, doc, allow_display=False, punctuation=punctuation).strip(), doc
+            )
             for t in abs_texts
         ]
         header_block.append("\n\n".join(abs_paras))
@@ -994,11 +1009,7 @@ def render_latex_document(
 
     emitted_fns: set[str] = set()
     visible_blocks = [b for b in doc.body_blocks if b.kind != "footnote"]
-    caret_fn_nums = {
-        m.group(1)
-        for b in (*doc.abstract_blocks, *visible_blocks)
-        for m in re.finditer(r"\[\^(\d{1,3})\]", b.text)
-    }
+    caret_fn_nums = collect_caret_footnote_nums(doc)
 
     def attach_inline_footnotes(rendered_prose: str) -> str:
         def repl(m: re.Match) -> str:
@@ -1028,6 +1039,7 @@ def render_latex_document(
             cmd = {2: "section", 3: "subsection", 4: "subsubsection"}.get(blk.level, "section")
             htxt = _replace_nonbody_fn_markers(
                 inject_latex_text(blk.text, doc, allow_display=False, in_heading=True, punctuation=punctuation).strip().replace("\n", " "),
+                doc,
                 in_heading=True,
             )
             body_chunks.append(f"\n\n\\{cmd}{{{htxt}}}\n\n")
@@ -1062,12 +1074,16 @@ def render_latex_document(
                     rf"\includegraphics[max width=0.92\linewidth,max height=0.45\textheight]{{figures/{fig_name}}}",
                 ]
                 if fig.caption:
-                    cap = inject_latex_text(fig.caption, doc, allow_display=False, punctuation=punctuation).strip()
+                    cap = _replace_nonbody_fn_markers(
+                        inject_latex_text(fig.caption, doc, allow_display=False, punctuation=punctuation).strip(), doc
+                    )
                     flines.append(rf"{{\small\caption*{{{cap}}}}}")
                 flines.append(f"\\end{{{f_env}}}")
                 body_chunks.append("\n\n" + "\n".join(flines) + "\n\n")
         elif blk.kind == "caption":
-            cap = inject_latex_text(blk.text, doc, allow_display=False, punctuation=punctuation).strip()
+            cap = _replace_nonbody_fn_markers(
+                inject_latex_text(blk.text, doc, allow_display=False, punctuation=punctuation).strip(), doc
+            )
             body_chunks.append(f"\n\n\\begin{{quote}}\\small {cap}\\end{{quote}}\n\n")
         elif blk.kind == "theorem":
             # Upright Japanese theorem block via amsthm/paragraph header (W2C12)
