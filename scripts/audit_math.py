@@ -528,16 +528,54 @@ def page_tiles(page) -> list[tuple[str, bytes]]:
 
 
 _JSON_STRING_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
-_INNER_ESCAPE_FIX_RE = re.compile(r'\\\\|\\"|\\/|\\u[0-9a-fA-F]{4}|\\r(?=\\n)|\\n([A-Za-z]*)|\\')
-_BEGIN_ENV_PREFIX_RE = re.compile(r'\\{1,2}begin\{[A-Za-z*]+\}(?:\[[^\]]*\])?(?:\{[^{}]*\})?[ \t]*$')
+_INNER_TOKEN_RE = re.compile(r'\\\\|\\"|\\/|\\u[0-9a-fA-F]{4}|\\r(?=\\n)|\\n([A-Za-z]*)|\\t([A-Za-z]*)|\\')
+_BEGIN_ENV_PREFIX_RE = re.compile(r'\\{1,2}begin\{[A-Za-z*]+\}(?:\[[^\]]*\])?(?:\{[^{}]*\})?[ \t]*(?:\\r)?$')
+_LINE_BREAK_PREFIX_RE = re.compile(
+    r'(?:\\{1,2}begin\{[A-Za-z*]+\}(?:\[[^\]]*\])?(?:\{[^{}]*\})?|\\\\\\\\(?:\[[^\]]*\])?|\\{1,2}hline)[ \t]*(?:\\r)?$'
+)
+_BARE_N_TEX_RE = re.compile(
+    r'^(?:neq|ne|nu|ni|nabla|notin|not|neg|negthinspace|natural|newline|nonumber|nobreak|noindent|'
+    r'nolimits|newcommand|normalsize|normalfont|nmid|nshortmid|nparallel|nshortparallel|nsim|ncong|'
+    r'nless|ngtr|nleq|ngeq|nleqslant|ngeqslant|nleqq|ngeqq|nprec|nsucc|npreceq|nsucceq|'
+    r'nsubset|nsupset|nsubseteq|nsupseteq|nsubseteqq|nsupseteqq|nexists|'
+    r'nleftarrow|nrightarrow|nLeftarrow|nRightarrow|nleftrightarrow|nLeftrightarrow|'
+    r'nwarrow|nearrow|nvdash|nvDash|nVdash|nVDash|ntriangleleft(?:eq)?|ntriangleright(?:eq)?)$'
+)
+_BARE_T_TEX_RE = re.compile(
+    r'^(?:tag|tbinom|text\w*|theta|times|tilde|tau|to|top|tan|tanh|tfrac|therefore|thick\w*|thin\w*|tiny|'
+    r'triangle\w*|tt)$'
+)
 
 
 def parse_reply(text: str) -> list[dict]:
     body = text[text.find("["): text.rfind("]") + 1]
 
+    def _is_bare_tab(inner: str, pos: int, letters: str) -> bool:
+        if not letters:
+            return False
+        after_nl = pos >= 2 and inner[pos - 2:pos] in ("\\n", "\\t")
+        return (not after_nl) or bool(_BARE_T_TEX_RE.match("t" + letters))
+
+    def _has_bare_escape(inner: str) -> bool:
+        for m in _INNER_TOKEN_RE.finditer(inner):
+            tok = m.group(0)
+            if tok in ("\\\\", '\\"', "\\/", "\\r") or tok.startswith("\\u"):
+                continue
+            if m.group(1) is not None:
+                letters = m.group(1)
+                if letters and _BARE_N_TEX_RE.match("n" + letters) and not _LINE_BREAK_PREFIX_RE.search(inner[: m.start()]):
+                    return True
+                continue
+            if m.group(2) is not None:
+                if _is_bare_tab(inner, m.start(), m.group(2)):
+                    return True
+                continue
+            return True
+        return False
+
     def _fix_string(sm: re.Match[str]) -> str:
         inner = sm.group(1)
-        if "\\" not in inner:
+        if "\\" not in inner or not _has_bare_escape(inner):
             return sm.group(0)
 
         def _fix_inner(m: re.Match[str]) -> str:
@@ -546,16 +584,17 @@ def parse_reply(text: str) -> list[dict]:
                 return tok
             if m.group(1) is not None:
                 letters = m.group(1)
-                if not letters:
-                    return tok  # `\n` before `\`, `&`, space, digit, etc. (1-letter `\n` is not a TeX macro)
-                if len(letters) == 1 and (
-                    letters not in ("e", "u", "i") or _BEGIN_ENV_PREFIX_RE.search(inner[: m.start()])
-                ):
-                    return tok  # `\nh_1`, `\nZ`, `\nv = 2`, or `\begin{aligned}\ne^x`
-                return "\\\\n" + letters
+                # Once mixed bare escapes are detected in this string, treat `\\\\\nu` as `\\` + bare `\nu`
+                # while still preserving newlines right after `\begin{...}` (e.g. `\begin{aligned}\ne^x`).
+                if letters and _BARE_N_TEX_RE.match("n" + letters) and not _BEGIN_ENV_PREFIX_RE.search(inner[: m.start()]):
+                    return "\\\\n" + letters
+                return tok
+            if m.group(2) is not None:
+                letters = m.group(2)
+                return ("\\\\t" + letters) if _is_bare_tab(inner, m.start(), letters) else tok
             return "\\\\"
 
-        return '"' + _INNER_ESCAPE_FIX_RE.sub(_fix_inner, inner) + '"'
+        return '"' + _INNER_TOKEN_RE.sub(_fix_inner, inner) + '"'
 
     # LaTeX backslashes are often left unescaped (`\beta` would silently become a backspace).
     body = _JSON_STRING_RE.sub(_fix_string, body)
