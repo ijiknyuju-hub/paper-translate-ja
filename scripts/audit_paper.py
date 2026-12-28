@@ -24,7 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from auto_glossary import load_glossary_data, term_matches  # noqa: E402
 from common import (atomic_write_text, configure_utf8_stdio, extract_cell_math_spans, sha256_text,  # noqa: E402
-                    strip_cell_math_spans)
+                    strip_cell_math_spans, update_translation_meta)
 from llm_client import VENDORS, call_llm, vendor_of  # noqa: E402
 from platform_config import (SINGLE_CLAUDE_MODEL, audit_stamp_uses_lightweight, detect_available_llms,  # noqa: E402
                              is_lightweight_model, load_user_settings, pick_default_llm)
@@ -544,17 +544,9 @@ def _check_patch(text_units: list[str], patch: dict) -> tuple[int | None, str]:
 
 
 def _update_meta(path: Path, source: Path) -> None:
-    meta_path = Path(str(path) + ".meta.json")
-    meta = json.loads(meta_path.read_text(encoding="utf-8-sig")) if meta_path.is_file() else {
-        "version": 2, "backend": "manual", "model": "manual",
-        "source_hash": sha256_text(source.read_text(encoding="utf-8-sig"))}
-    meta.update(
-        result="manual",
-        reason="audit_paper auto-patch",
-        date=str(date.today()),
-        output_hash=sha256_text(path.read_text(encoding="utf-8-sig")),
+    update_translation_meta(
+        path, source, reason="audit_paper auto-patch", create_if_missing=True, refresh_source_hash=False
     )
-    atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
 
 
 def apply_patches(paper_dir: Path, items: list[dict], results: dict[str, dict], canary_ids: set[str] = frozenset(),

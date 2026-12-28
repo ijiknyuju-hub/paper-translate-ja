@@ -14,7 +14,8 @@ from arxiv_tex_ingest import collect_macros, strip_comments
 
 from auto_glossary import apply_source_typos, load_glossary_data, term_matches, term_pattern
 from common import (INLINE_DOLLAR_RE, extract_cell_math_spans, find_source_pdf,
-                    sha256_bytes, sha256_file, sha256_text, strip_cell_math_spans, strip_digit_commas)
+                    normalize_pct_ranges, sha256_bytes, sha256_file, sha256_text,
+                    strip_cell_math_spans, strip_digit_commas)
 from paper_ir import is_reference_stem, load_paper_document
 from render_latex import render_latex_document
 from render_obsidian import render_obsidian_markdown
@@ -240,12 +241,8 @@ ACRONYM_DEF_RE = re.compile(r"\(([A-Z]{2,8}?)s?\)")
 ROMAN_RE = re.compile(r"[IVX]+")
 
 
-_PCT_RANGE_RE = re.compile(r"(?<=\d%)[\-−](?=\d+(?:\.\d+)?%)")
-
-
 def _extract_signed_numbers(text: str) -> Counter:
-    cleaned = strip_digit_commas(strip_cell_math_spans(PLACEHOLDER_RE.sub("", text)))
-    cleaned = _PCT_RANGE_RE.sub("–", cleaned)
+    cleaned = normalize_pct_ranges(strip_digit_commas(strip_cell_math_spans(PLACEHOLDER_RE.sub("", text))))
     return Counter(tok.replace("−", "-") for tok in SIGNED_NUM_RE.findall(cleaned))
 
 

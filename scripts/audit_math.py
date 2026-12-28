@@ -32,7 +32,7 @@ import pymupdf as fitz
 import platform_config
 from audit_paper import read_tsv
 from common import (atomic_write_text, configure_utf8_stdio, extract_cell_math_spans, sha256_file,
-                    sha256_text, strip_cell_math_spans, unsafe_tex)
+                    sha256_text, strip_cell_math_spans, unsafe_tex, update_translation_meta)
 from llm_client import call_claude_vision
 from math_extract_v2 import pdf_tag_hits, validate_draft_dir
 from paper_ir import (find_source_pdf, has_unconverted_tokens, is_reference_stem, is_tex_source, list_table_tsvs,
@@ -401,16 +401,43 @@ def collect_items(paper_dir: Path, doc) -> dict:
             continue
         risky = bool(flags.get(f"IM:{key}"))
         covered: set[int] = set()
+        cid_page_counts: Counter[int] = Counter()
         cids = cids_by_latex.get(squash(latex), [])
         for cid in cids:
             occ_list = [o for o in candidates[cid].get("occurrences", []) if _occ_alive(cid, o)]
+            for occ in occ_list:
+                cid_page_counts[occ["page"]] += 1
             for occ in occ_list if risky else occ_list[:1]:
                 if occ["page"] in covered:
                     continue
                 covered.add(occ["page"])
                 add("IM", key, latex, occ["page"], cid_context(cid, occ), cid=cid)
-        for occ in occs:  # hand-typed math and occurrences the extractor never saw
-            if occ["page"] is not None and occ["page"] not in covered and (not cids or not covered or risky):
+        remaining_cid = Counter(cid_page_counts)
+        total_cid_occs = sum(cid_page_counts.values())
+        for occ in occs:
+            p_direct = occ.get("page")
+            if p_direct is not None and remaining_cid[p_direct] > 0:
+                remaining_cid[p_direct] -= 1
+        pending_occs = [
+            occ for occ in occs
+            if occ["page"] is not None and occ["page"] not in covered and (not cids or not covered or risky)
+        ]
+        suppressed_idx: set[int] = set()
+        if len(occs) <= total_cid_occs and pending_occs:
+            # Order-independent check: only suppress ambiguous `near_hint` duplicates when total prose
+            # uses do not exceed extracted `cid` occurrences and competing matches fit `remaining_cid[h]`.
+            by_cov_hint: dict[int, list[int]] = defaultdict(list)
+            for idx, occ in enumerate(pending_occs):
+                cov_hints = [h for h in occ.get("near_hint", []) if h in covered and remaining_cid[h] > 0]
+                if len(cov_hints) == 1:
+                    by_cov_hint[cov_hints[0]].append(idx)
+            for h, idxs in by_cov_hint.items():
+                if len(idxs) <= remaining_cid[h]:
+                    suppressed_idx.update(idxs)
+        for idx, occ in enumerate(pending_occs):  # hand-typed math and occurrences the extractor never saw
+            if idx in suppressed_idx:
+                continue
+            if occ["page"] not in covered:
                 covered.add(occ["page"])
                 extra_im = {"near_hint": occ["near_hint"]} if occ.get("near_hint") else {}
                 add("IM", key, latex, occ["page"], occ["context"], **extra_im)
@@ -500,10 +527,38 @@ def page_tiles(page) -> list[tuple[str, bytes]]:
     return out
 
 
+_JSON_STRING_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
+_INNER_ESCAPE_FIX_RE = re.compile(r'\\\\|\\"|\\/|\\u[0-9a-fA-F]{4}|\\r(?=\\n)|\\n([A-Za-z]*)|\\')
+_BEGIN_ENV_PREFIX_RE = re.compile(r'\\{1,2}begin\{[A-Za-z*]+\}(?:\[[^\]]*\])?(?:\{[^{}]*\})?[ \t]*$')
+
+
 def parse_reply(text: str) -> list[dict]:
     body = text[text.find("["): text.rfind("]") + 1]
+
+    def _fix_string(sm: re.Match[str]) -> str:
+        inner = sm.group(1)
+        if "\\" not in inner:
+            return sm.group(0)
+
+        def _fix_inner(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            if tok in ("\\\\", '\\"', "\\/", "\\r") or tok.startswith("\\u"):
+                return tok
+            if m.group(1) is not None:
+                letters = m.group(1)
+                if not letters:
+                    return tok  # `\n` before `\`, `&`, space, digit, etc. (1-letter `\n` is not a TeX macro)
+                if len(letters) == 1 and (
+                    letters not in ("e", "u", "i") or _BEGIN_ENV_PREFIX_RE.search(inner[: m.start()])
+                ):
+                    return tok  # `\nh_1`, `\nZ`, `\nv = 2`, or `\begin{aligned}\ne^x`
+                return "\\\\n" + letters
+            return "\\\\"
+
+        return '"' + _INNER_ESCAPE_FIX_RE.sub(_fix_inner, inner) + '"'
+
     # LaTeX backslashes are often left unescaped (`\beta` would silently become a backspace).
-    body = re.sub(r'\\\\|\\"|\\', lambda m: m.group(0) if len(m.group(0)) == 2 else "\\\\", body)
+    body = _JSON_STRING_RE.sub(_fix_string, body)
     data = json.loads(body)
     return [d for d in data if isinstance(d, dict) and "id" in d]
 
@@ -741,13 +796,9 @@ def compile_check(formulas: dict[str, str], macros: str = "") -> set[str]:
 
 
 def _update_meta(path: Path, source: Path) -> None:
-    meta_path = Path(str(path) + ".meta.json")
-    if not meta_path.is_file():
-        return
-    meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
-    meta.update(result="manual", reason="audit_math fix", date=str(date.today()),
-                source_hash=sha256_file(source), output_hash=sha256_file(path))
-    atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+    update_translation_meta(
+        path, source, reason="audit_math fix", create_if_missing=False, refresh_source_hash=True
+    )
 
 
 def _split_token(paper_dir: Path, stem: str, para_index: int, old: str, new: str) -> bool:

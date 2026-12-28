@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+from datetime import date
 import hashlib
 import json
 import os
@@ -32,6 +33,14 @@ def configure_utf8_stdio() -> None:
 def strip_digit_commas(text: str) -> str:
     """`3,000` -> `3000`, so number checks ignore thousands separators."""
     return re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)
+
+
+PCT_RANGE_RE = re.compile(r"(?<=\d%)[\-−](?=\d+(?:\.\d+)?%)")
+
+
+def normalize_pct_ranges(text: str) -> str:
+    """Normalize two-sided percentage ranges (`5%-20%` -> `5%–20%`) without masking signed numbers."""
+    return PCT_RANGE_RE.sub("–", text)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -86,6 +95,38 @@ def atomic_write_text(path: Path, content: str) -> None:
 
 def atomic_write_json(path: Path, obj: Any) -> None:
     atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+
+
+def update_translation_meta(
+    path: Path,
+    source: Path,
+    *,
+    reason: str,
+    create_if_missing: bool = True,
+    refresh_source_hash: bool = False,
+) -> None:
+    """Refresh `<path>.meta.json` hashes and manual provenance after an automated fix."""
+    meta_path = Path(str(path) + ".meta.json")
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+    elif create_if_missing:
+        meta = {
+            "version": 2,
+            "backend": "manual",
+            "model": "manual",
+            "source_hash": sha256_text(source.read_text(encoding="utf-8-sig")),
+        }
+    else:
+        return
+    if refresh_source_hash or "source_hash" not in meta:
+        meta["source_hash"] = sha256_text(source.read_text(encoding="utf-8-sig"))
+    meta.update(
+        result="manual",
+        reason=reason,
+        date=str(date.today()),
+        output_hash=sha256_text(path.read_text(encoding="utf-8-sig")),
+    )
+    atomic_write_json(meta_path, meta)
 
 
 # ---------------------------------------------------------------- subprocess

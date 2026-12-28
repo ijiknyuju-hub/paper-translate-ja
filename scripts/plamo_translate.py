@@ -38,7 +38,8 @@ import urllib.request
 
 import platform_config
 from common import (atomic_write_json, atomic_write_text, cell_math_matches, configure_utf8_stdio,
-                    extract_cell_math_spans, sha256_text, strip_cell_math_spans, strip_digit_commas, sub_cell_math_spans)
+                    extract_cell_math_spans, normalize_pct_ranges, sha256_text, strip_cell_math_spans,
+                    strip_digit_commas, sub_cell_math_spans)
 from auto_glossary import (
     apply_source_typos,
     canonical_term,
@@ -996,8 +997,8 @@ def translate_section_with_guard(
         raise RuntimeError(f"{source_path.stem}: placeholder count mismatch after assembly")
 
     # Numeric literal sanity check (warn in meta if minor, fail if catastrophic)
-    en_num_src = re.sub(r"(?<=\d%)[\-−](?=\d+(?:\.\d+)?%)", "–", strip_digit_commas(PLACEHOLDER_RE.sub("", source_text)))
-    ja_num_src = re.sub(r"(?<=\d%)[\-−](?=\d+(?:\.\d+)?%)", "–", strip_digit_commas(PLACEHOLDER_RE.sub("", final_ja)))
+    en_num_src = normalize_pct_ranges(strip_digit_commas(PLACEHOLDER_RE.sub("", source_text)))
+    ja_num_src = normalize_pct_ranges(strip_digit_commas(PLACEHOLDER_RE.sub("", final_ja)))
     en_nums = Counter(NUMBER_RE.findall(en_num_src))
     ja_nums = Counter(NUMBER_RE.findall(ja_num_src))
     missing_nums = dict(en_nums - ja_nums)
@@ -1223,8 +1224,8 @@ def translate_tsv_table(
                     typo_count += holder["typos"]
                     translated_cells += 1
 
-            en_prose_only = re.sub(r"(?<=\d%)[\-−](?=\d+(?:\.\d+)?%)", "–", strip_digit_commas(strip_cell_math_spans(PLACEHOLDER_RE.sub("", raw))))
-            ja_prose_only = re.sub(r"(?<=\d%)[\-−](?=\d+(?:\.\d+)?%)", "–", strip_digit_commas(strip_cell_math_spans(PLACEHOLDER_RE.sub("", cand))))
+            en_prose_only = normalize_pct_ranges(strip_digit_commas(strip_cell_math_spans(PLACEHOLDER_RE.sub("", raw))))
+            ja_prose_only = normalize_pct_ranges(strip_digit_commas(strip_cell_math_spans(PLACEHOLDER_RE.sub("", cand))))
             missing_nums = Counter(NUMBER_RE.findall(en_prose_only)) - Counter(NUMBER_RE.findall(ja_prose_only))
             if missing_nums:  # e.g. "$60–100,000" expanded to "60,000～100,000": report, do not abort (as in body text)
                 numeric_warnings[f"r{r_idx}c{c_idx}"] = dict(missing_nums)
