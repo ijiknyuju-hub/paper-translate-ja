@@ -39,6 +39,19 @@ $PY "$S/paper_ja.py" audit "$P" --emit-verify
 # -> 出力された $P/_scratch/audit-pack/verify_payload.txt だけを別会社の非軽量モデルに読ませて JSON 応答を保存
 $PY "$S/paper_ja.py" audit "$P" --apply-verify "$P/_scratch/audit-pack/verify_reply.json" \
   --verifier-llm gemini --verifier-model gemini-4-neon-high --stamp
+
+# T3 Code 等で1次監査や数式画像照合もサブエージェントへ委譲する場合（単体 CLI が枠外・未ログインのとき）
+# 盲検性を保つため、各 batch_*.json / shard_*.txt は必ず1ファイルにつき独立した別セッション1つへ委譲する
+$PY "$S/paper_ja.py" audit-math "$P" --model claude-opus-5-5 --emit-pack [--reuse-cache-model claude-opus-5-6]
+# -> $P/_scratch/math-audit/pack/batch_*.json と tiles/*.png をバッチごとに別セッションで読ませて reply_*.json を保存
+$PY "$S/paper_ja.py" audit-math "$P" --model claude-opus-5-5 --apply-pack "$P/_scratch/math-audit/pack"
+# -> 終了コード 10（needs_next_round: true）のときは再読・記号再確認・確認読み用の新しい batch_*.json が出力されるため、
+#    同様に reply_*.json を保存して終了コード 0（合格）または 1（失敗）になるまで --apply-pack を繰り返す
+
+$PY "$S/paper_ja.py" audit "$P" --emit-primary --shards 2
+# -> $P/_scratch/audit-pack/primary/shard_*.txt をシャードごとに別セッションで読ませて reply_*.json を保存
+$PY "$S/paper_ja.py" audit "$P" --apply-primary "$P/_scratch/audit-pack/primary" \
+  --llm claude --model claude-opus-5-5 --emit-verify
 ```
 
 | 経路 | 訳文監査（`prose_trust`） | 数式照合（`math_trust`） | 最終 `reader_trust` |

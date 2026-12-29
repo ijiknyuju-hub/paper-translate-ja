@@ -1231,7 +1231,7 @@ def resolve_audit_plan(
             "verifier_model": verifier_model}
 
 
-def _extract_pack_id(text: str) -> str | None:
+def _extract_pack_meta(text: str) -> tuple[str | None, int | None]:
     decoder = json.JSONDecoder()
     for m in re.finditer(r"\{", text):
         try:
@@ -1240,31 +1240,43 @@ def _extract_pack_id(text: str) -> str | None:
             continue
         if isinstance(obj, dict) and isinstance(obj.get("results"), list):
             pid = obj.get("pack_id")
-            return str(pid).strip() if isinstance(pid, str) and pid.strip() else None
-    return None
+            pack_id = str(pid).strip() if isinstance(pid, str) and pid.strip() else None
+            sh = obj.get("shard")
+            shard_idx = int(sh) if isinstance(sh, int) and not isinstance(sh, bool) else None
+            return pack_id, shard_idx
+    return None, None
+
+
+def _extract_pack_id(text: str) -> str | None:
+    return _extract_pack_meta(text)[0]
 
 
 def _prior_unverified_ids(paper_dir: Path) -> list[str]:
-    """Collect IDs from any unfinished external verify state or prior residual_blocking findings (R3)."""
+    """Collect IDs from any unfinished external verify/primary state or prior residual_blocking findings (R3)."""
     pack_dir = Path(paper_dir).resolve() / "_scratch/audit-pack"
     carry: list[str] = []
-    state_p = pack_dir / "verify_state.json"
-    if state_p.is_file():
-        try:
-            st = json.loads(state_p.read_text(encoding="utf-8-sig"))
-            if isinstance(st, dict):
-                carry.extend(str(i) for i in (st.get("changed_ids") or []) if i)
-        except (OSError, ValueError):
-            pass
+    for name, key in (("verify_state.json", "changed_ids"), ("primary_state.json", "carry_ids")):
+        state_p = pack_dir / name
+        if state_p.is_file():
+            try:
+                st = json.loads(state_p.read_text(encoding="utf-8-sig"))
+                if isinstance(st, dict):
+                    carry.extend(str(i) for i in (st.get(key) or []) if i)
+            except (OSError, ValueError):
+                pass
     rep_p = pack_dir / "audit_report_v2.json"
     if rep_p.is_file():
         try:
             rep = json.loads(rep_p.read_text(encoding="utf-8-sig"))
-            if isinstance(rep, dict) and not rep.get("passed"):
+            if isinstance(rep, dict):
                 ver = rep.get("verification") or {}
-                for rb in ver.get("residual_blocking") or []:
-                    if isinstance(rb, dict) and rb.get("id"):
-                        carry.append(str(rb["id"]))
+                unverified_primary = bool(rep.get("external_primary") and not ver.get("ran"))
+                if (not rep.get("passed")) or unverified_primary:
+                    carry.extend(str(i) for i in (rep.get("carry_ids") or []) if i)
+                if not rep.get("passed"):
+                    for rb in ver.get("residual_blocking") or []:
+                        if isinstance(rb, dict) and rb.get("id"):
+                            carry.append(str(rb["id"]))
         except (OSError, ValueError):
             pass
     return list(dict.fromkeys(carry))
@@ -1290,6 +1302,294 @@ def _manual_edited_ids(paper_dir: Path, items: list[dict]) -> list[str]:
             if cid in item_ids and cid not in found:
                 found.append(cid)
     return found
+
+
+def _normalize_external_identity(
+    llm: str | None,
+    model: str | None,
+    *,
+    role: str,
+    cfg: dict | None = None,
+) -> tuple[str, str]:
+    cfg = cfg or {}
+    if llm in (None, "", "auto"):
+        llm = cfg.get("llm")
+    if isinstance(model, str):
+        model = model.strip() or None
+        if model and model.lower() in ("auto", "default", "unknown", "none"):
+            model = None
+    if not model and cfg.get("llm") in (None, llm):
+        raw_cfg_m = cfg.get("model")
+        model = str(raw_cfg_m).strip() if isinstance(raw_cfg_m, str) and raw_cfg_m.strip() else None
+    if not llm or llm not in VENDORS:
+        raise ValueError(
+            f"external {role} requires --llm (e.g. claude, gemini, codex, openai, anthropic) "
+            f"or settings.models.audit_{role}.llm"
+        )
+    if not model:
+        raise ValueError(f"external {role} requires an explicit concrete model ID")
+    if llm in ("claude", "gemini", "codex", "anthropic"):
+        if vendor_of(llm, model) != VENDORS[llm]:
+            raise ValueError(f"--model {model!r} does not match --llm {llm!r}")
+    if is_lightweight_model(model):
+        raise ValueError(f"external {role} refuses lightweight model {model!r}")
+    return llm, model
+
+
+def emit_primary_pack(
+    paper_dir: Path,
+    *,
+    shards: int = 4,
+    seed: int = 42,
+    carry_ids: list[str] | None = None,
+) -> dict:
+    """Emit blind sharded primary-audit payloads (`primary/shard_XX.txt`) and state (`primary_state.json`)
+    so an external delegated subagent (e.g. T3 Code `delegate_task`) can execute the primary audit pass."""
+    paper_dir = Path(paper_dir).resolve()
+    collected = collect_audit_items(paper_dir)
+    if collected["mechanical_errors"]:
+        raise RuntimeError(f"cannot emit primary pack with mechanical errors: {collected['mechanical_errors']}")
+    items = collected["items"]
+    if not items:
+        raise RuntimeError("cannot emit primary pack: no auditable items found")
+    terms, _ = load_glossary_data(paper_dir / "rebuild/glossary.json")
+    corpus = "\n".join(it["en"] for it in items)
+    glossary = [(t["en"], t["ja"]) for t in terms if t["ja"] and term_matches(t["en"], corpus)]
+
+    batch, manifest = inject_canaries(items, seed=seed)
+    eff_shards = max(2, shards) if len(items) >= 2 else 1
+    groups = make_shards(batch, eff_shards)
+    if len(groups) == 1 and manifest:
+        # On 1-item documents a canary cannot be separated from its source; drop overlapping canary only if impossible.
+        src_ids = {it["id"] for it in items}
+        if any(m.get("source_id") in src_ids for m in manifest):
+            raise RuntimeError("cannot separate primary canaries from source items on a 1-item document")
+
+    pack_id = secrets.token_hex(6)
+    pack_dir = paper_dir / "_scratch/audit-pack"
+    primary_dir = pack_dir / "primary"
+    primary_dir.mkdir(parents=True, exist_ok=True)
+    for stale_name in ("verify_state.json", "verify_payload.txt", "primary_state.json"):
+        stale_p = pack_dir / stale_name
+        if stale_p.is_file():
+            stale_p.unlink()
+    for old_f in primary_dir.glob("shard_*.txt"):
+        old_f.unlink()
+
+    shard_meta: list[dict] = []
+    shard_files: list[str] = []
+    for idx, grp in enumerate(groups, 1):
+        rng = random.Random(f"{seed}:{pack_id}:primary:{idx}")
+        shuffled = list(grp)
+        rng.shuffle(shuffled)
+        alias_to_real = {f"s{idx:02d}_u{j:03d}": it["id"] for j, it in enumerate(shuffled, 1)}
+        aliased = [{k: v for k, v in it.items() if k != "source_id"} | {"id": f"s{idx:02d}_u{j:03d}"}
+                   for j, it in enumerate(shuffled, 1)]
+        shard_prompt = PRIMARY_PROMPT.replace(
+            '{"results":[',
+            f'{{"pack_id":"{pack_id}","shard":{idx},"results":[',
+        )
+        payload_path = primary_dir / f"shard_{idx:02d}.txt"
+        atomic_write_text(payload_path, shard_prompt + "\n" + _payload(aliased, glossary))
+        shard_files.append(str(payload_path))
+        shard_meta.append({
+            "index": idx,
+            "payload": str(payload_path),
+            "items": len(aliased),
+            "alias_to_real": alias_to_real,
+        })
+
+    hashes = auditable_hashes(load_paper_document(paper_dir).input_hashes)
+    state_path = pack_dir / "primary_state.json"
+    state = {
+        "version": 1,
+        "pack_id": pack_id,
+        "date": str(date.today()),
+        "seed": seed,
+        "carry_ids": list(dict.fromkeys(carry_ids or [])),
+        "total_items": len(items),
+        "skipped_non_prose": collected["skipped_non_prose"],
+        "manifest": manifest,
+        "shards": shard_meta,
+        "hashes": hashes,
+    }
+    atomic_write_text(state_path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    return {
+        "pack_id": pack_id,
+        "primary_dir": str(primary_dir),
+        "primary_state": str(state_path),
+        "shards": shard_files,
+        "total_items": len(items),
+        "planted_canaries": len(manifest),
+    }
+
+
+def apply_primary_replies(
+    paper_dir: Path,
+    replies_path: Path,
+    *,
+    primary_llm: str | None,
+    primary_model: str | None,
+    apply_minor: bool = False,
+    dry_run: bool = False,
+    emit_verify: bool = False,
+    settings: dict | None = None,
+) -> tuple[dict, dict | None]:
+    """Score external delegated primary-audit replies, apply safe patches, and optionally emit verify pack."""
+    started = time.monotonic()
+    paper_dir = Path(paper_dir).resolve()
+    p_cfg = ((settings or {}).get("models") or {}).get("audit_primary") or {}
+    eff_llm, eff_model = _normalize_external_identity(primary_llm, primary_model, role="primary", cfg=p_cfg)
+
+    pack_dir = paper_dir / "_scratch/audit-pack"
+    state_path = pack_dir / "primary_state.json"
+    if not state_path.is_file():
+        raise FileNotFoundError(f"primary_state.json not found in {pack_dir}; run 'audit --emit-primary' first")
+    state = json.loads(state_path.read_text(encoding="utf-8-sig"))
+
+    current_hashes = auditable_hashes(load_paper_document(paper_dir).input_hashes)
+    if state.get("hashes") != current_hashes:
+        raise RuntimeError("paper files changed since --emit-primary; re-run 'audit --emit-primary'")
+
+    replies_target = Path(replies_path).expanduser().resolve()
+    shards_meta: list[dict] = state.get("shards") or []
+    if not shards_meta:
+        raise RuntimeError("primary_state.json has no shard metadata")
+
+    expected_pack_id = state.get("pack_id")
+    all_results: dict[str, dict] = {}
+    shard_reports: list[dict] = []
+    for sh in shards_meta:
+        idx = int(sh["index"])
+        if replies_target.is_dir():
+            rfile = replies_target / f"reply_{idx:02d}.json"
+        elif replies_target.is_file() and len(shards_meta) == 1:
+            rfile = replies_target
+        else:
+            raise FileNotFoundError(
+                f"expected a directory containing reply_01.json..reply_{len(shards_meta):02d}.json: {replies_target}"
+            )
+        if not rfile.is_file():
+            raise FileNotFoundError(f"missing primary shard reply file: {rfile}")
+        raw = rfile.read_text(encoding="utf-8-sig")
+        r_pack_id, r_shard = _extract_pack_meta(raw)
+        if expected_pack_id and r_pack_id != expected_pack_id:
+            raise RuntimeError(
+                f"reply {rfile.name} pack_id {r_pack_id!r} does not match primary_state.json ({expected_pack_id!r})"
+            )
+        if r_shard != idx:
+            raise RuntimeError(f"reply {rfile.name} shard {r_shard!r} does not match expected shard {idx}")
+        parsed = parse_results(raw)
+        alias_to_real: dict[str, str] = sh.get("alias_to_real") or {}
+        sh_missing: list[str] = []
+        for alias, real_id in alias_to_real.items():
+            if alias in parsed:
+                all_results[real_id] = {**parsed[alias], "id": real_id}
+            else:
+                sh_missing.append(real_id)
+        shard_reports.append({
+            "index": idx,
+            "items": len(alias_to_real),
+            "calls": [],
+            "errors": [],
+            "missing": sh_missing,
+            "seconds": 0.0,
+            "external": True,
+        })
+
+    collected = collect_audit_items(paper_dir)
+    items = collected["items"]
+    manifest = state.get("manifest") or []
+    canary_ids = {m["id"] for m in manifest}
+    canary = score_canaries(manifest, all_results)
+    results = {k: v for k, v in all_results.items() if k not in canary_ids}
+    write_blocked = dry_run or canary["canary_recall"] != 1.0
+    patched = apply_patches(paper_dir, items, results, canary_ids, apply_minor, write_blocked)
+
+    rejected_ids = {r["id"] for r in patched["rejected_patches"]}
+    changed_ids = set(patched["changed_ids"])
+    unresolved = [{"id": k, "severity": r["severity"], "issue": r["issue"]} for k, r in results.items()
+                  if r["status"] == "mismatch" and r["severity"] in BLOCKING
+                  and (k in rejected_ids or k not in changed_ids)]
+    missing = [i for s in shard_reports for i in s["missing"] if i not in canary_ids]
+    missing_canaries = [m["id"] for m in manifest if m["id"] not in all_results]
+
+    passed = (
+        not unresolved
+        and not missing
+        and not missing_canaries
+        and not collected["mechanical_errors"]
+        and canary["canary_recall"] == 1.0
+    )
+    report = {
+        "paper_dir": str(paper_dir),
+        "date": str(date.today()),
+        "dry_run": dry_run,
+        "external_primary": True,
+        "primary_llm": eff_llm,
+        "primary_model": eff_model,
+        "carry_ids": list(dict.fromkeys([*(state.get("carry_ids") or []), *patched["changed_ids"]])),
+        "passed": passed,
+        "patches_withheld": write_blocked and not dry_run,
+        "metrics": {
+            "total_seconds": round(time.monotonic() - started, 2),
+            "shard_seconds": [0.0 for _ in shard_reports],
+            "total_items": len(items),
+            "skipped_non_prose": len(collected["skipped_non_prose"]),
+            "detected_mismatches": sum(r["status"] == "mismatch" for r in results.values()),
+            "applied_patches": len(patched["applied"]),
+            "rejected_patches": len(patched["rejected_patches"]),
+            "canary_planted": canary["planted"],
+            "canary_recall": canary["canary_recall"],
+            "verifier_canary_planted": None,
+            "verifier_canary_recall": None,
+            "cross_residual_blocking": None,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "tokens_estimated": False,
+            "cost_usd": None,
+        },
+        "skipped_non_prose": collected["skipped_non_prose"],
+        "mechanical_errors": collected["mechanical_errors"],
+        "canary": canary,
+        "results": list(results.values()),
+        "applied": patched["applied"],
+        "rejected_patches": patched["rejected_patches"],
+        "unresolved": unresolved,
+        "missing_ids": missing,
+        "shards": shard_reports,
+        "verification": {"ran": False, "reason": "external primary only", "residual_blocking": [],
+                         "missing": [], "calls": [],
+                         "canary": {"canary_recall": None, "planted": 0, "detail": []}, "canary_recall": None},
+        "repair_rounds": [],
+        "stamp": None,
+    }
+    report_path = pack_dir / "audit_report_v2.json"
+    if not dry_run:
+        atomic_write_text(report_path, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    report["report_file"] = str(report_path)
+
+    pack_info = None
+    if passed and not dry_run:
+        if emit_verify:
+            pack_info = emit_verification_pack(
+                paper_dir,
+                report,
+                seed=int(state.get("seed", 42)),
+                primary_llm=eff_llm,
+                primary_model=eff_model,
+                primary_lightweight=False,
+                carry_ids=state.get("carry_ids") or [],
+            )
+    if (passed or canary["canary_recall"] != 1.0) and not dry_run:
+        # Invalidate pack state on pass or failed canary so leaked canary ground truth in report cannot be replayed.
+        if state_path.is_file():
+            state_path.unlink()
+        for sh in shards_meta:
+            sp = Path(sh["payload"])
+            if sp.is_file():
+                sp.unlink()
+    return report, pack_info
 
 
 def emit_verification_pack(
@@ -1626,6 +1926,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--apply-minor", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--stamp", action="store_true")
+    ap.add_argument("--emit-primary", action="store_true",
+                    help="emit blind sharded primary-audit payloads for delegated execution")
+    ap.add_argument("--apply-primary", type=Path, default=None, metavar="REPLIES_DIR_OR_JSON",
+                    help="score delegated primary-audit replies against primary_state.json (combine with --emit-verify)")
     ap.add_argument("--emit-verify", action="store_true",
                     help="run primary audit + patches, then emit a blind verification pack for delegated verification")
     ap.add_argument("--apply-verify", type=Path, default=None, metavar="REPLY_JSON",
@@ -1634,6 +1938,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="local re-patch rounds for errors left after cross verification")
     configure_utf8_stdio()
     a = ap.parse_args(argv)
+    if a.emit_primary and (a.apply_primary is not None or a.emit_verify or a.apply_verify is not None or a.dry_run or a.stamp):
+        ap.error("--emit-primary cannot be combined with --apply-primary, --emit-verify, --apply-verify, --dry-run, or --stamp")
+    if a.apply_primary is not None and (a.apply_verify is not None or a.stamp):
+        ap.error("--apply-primary cannot be combined with --apply-verify or --stamp")
     if a.emit_verify and a.apply_verify is not None:
         ap.error("cannot combine --emit-verify and --apply-verify")
     if a.emit_verify and a.dry_run:
@@ -1647,6 +1955,46 @@ def main(argv: list[str] | None = None) -> int:
         settings = load_user_settings(strict=True)
     except ValueError as exc:
         ap.error(str(exc))
+
+    if a.emit_primary:
+        try:
+            carry = _prior_unverified_ids(a.paper_dir)
+            info = emit_primary_pack(a.paper_dir, shards=a.shards, seed=a.seed, carry_ids=carry)
+        except (ValueError, RuntimeError) as exc:
+            print(f"[audit] emit-primary error: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({"primary_pack": info}, ensure_ascii=False, indent=2))
+        return 0
+
+    if a.apply_primary is not None:
+        try:
+            report, pack_info = apply_primary_replies(
+                a.paper_dir,
+                a.apply_primary,
+                primary_llm=a.llm,
+                primary_model=a.model,
+                apply_minor=a.apply_minor,
+                dry_run=a.dry_run,
+                emit_verify=a.emit_verify,
+                settings=settings,
+            )
+        except ValueError as exc:
+            ap.error(str(exc))
+        except (FileNotFoundError, RuntimeError) as exc:
+            print(f"[audit] apply-primary error: {exc}", file=sys.stderr)
+            return 1
+        out_json = {
+            "passed": report["passed"],
+            **report["metrics"],
+            "unresolved": len(report["unresolved"]),
+            "missing": len(report["missing_ids"]),
+            "mechanical_errors": len(report["mechanical_errors"]),
+            "report": report["report_file"],
+        }
+        if pack_info is not None:
+            out_json["verify_pack"] = pack_info
+        print(json.dumps(out_json, ensure_ascii=False, indent=2))
+        return 0 if report["passed"] else 1
 
     if a.apply_verify is not None:
         try:

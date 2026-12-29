@@ -404,15 +404,19 @@ def main(argv: list[str] | None = None) -> int:
         p_aud.add_argument(opt, default=None)
     p_aud.add_argument("--shards", type=int, default=None)
     p_aud.add_argument("--max-repair-rounds", type=int, default=None)
+    p_aud.add_argument("--apply-primary", type=Path, default=None)
     p_aud.add_argument("--apply-verify", type=Path, default=None)
-    for opt in ("--apply-minor", "--dry-run", "--stamp", "--emit-verify"):
+    for opt in ("--apply-minor", "--dry-run", "--stamp", "--emit-primary", "--emit-verify"):
         p_aud.add_argument(opt, action="store_true")
 
     p_am = sub.add_parser("audit-math", help="Check PDF-derived math against page images (audit_math.py)")
     p_am.add_argument("paper_dir", type=Path)
     p_am.add_argument("--model", default=None,
                       help="Vision model (default: auto — claude-sonnet-5-6 with <=1 LLM vendor, claude-opus-5-6 with >=2)")
-    for opt in ("--dry-run", "--verify-tex-tags", "--no-cache"):
+    p_am.add_argument("--reuse-cache-model", action="append", default=[],
+                      help="Additional non-lightweight model ID whose cached OK entries may be reused")
+    p_am.add_argument("--apply-pack", type=Path, default=None)
+    for opt in ("--dry-run", "--verify-tex-tags", "--no-cache", "--emit-pack"):
         p_am.add_argument(opt, action="store_true")
 
     p_ag = sub.add_parser("auto-glossary", help="Draft rebuild/glossary.json with an LLM (quote-verified)")
@@ -525,11 +529,11 @@ def main(argv: list[str] | None = None) -> int:
 
         forwarded = [str(args.paper_dir)]
         for name in ("llm", "model", "verifier_llm", "verifier_model", "mode", "shards",
-                     "max_repair_rounds", "apply_verify"):
+                     "max_repair_rounds", "apply_primary", "apply_verify"):
             value = getattr(args, name)
             if value is not None:
                 forwarded += ["--" + name.replace("_", "-"), str(value)]
-        forwarded += ["--" + name.replace("_", "-") for name in ("apply_minor", "dry_run", "stamp", "emit_verify")
+        forwarded += ["--" + name.replace("_", "-") for name in ("apply_minor", "dry_run", "stamp", "emit_primary", "emit_verify")
                       if getattr(args, name)]
         return audit_paper.main(forwarded)
 
@@ -537,7 +541,11 @@ def main(argv: list[str] | None = None) -> int:
         import audit_math
 
         forwarded = [str(args.paper_dir)] + (["--model", args.model] if args.model else [])
-        forwarded += ["--" + n.replace("_", "-") for n in ("dry_run", "verify_tex_tags", "no_cache") if getattr(args, n)]
+        for m in args.reuse_cache_model:
+            forwarded += ["--reuse-cache-model", m]
+        if args.apply_pack is not None:
+            forwarded += ["--apply-pack", str(args.apply_pack)]
+        forwarded += ["--" + n.replace("_", "-") for n in ("dry_run", "verify_tex_tags", "no_cache", "emit_pack") if getattr(args, n)]
         return audit_math.main(forwarded)
 
     if args.cmd == "auto-glossary":

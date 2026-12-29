@@ -812,6 +812,8 @@ def math_stamp_valid(root: Path) -> bool:
         data = _load_json(path)
         if is_lightweight_model(str(data.get("model") or "")):
             return False
+        if any(is_lightweight_model(str(m or "")) for m in (data.get("cache_models") or [])):
+            return False
         current = math_audit_hashes(root)
         recorded = {
             k: v for k, v in (data.get("hashes") or {}).items()
