@@ -345,6 +345,16 @@ class ExternalPrimaryPackTests(unittest.TestCase):
             audit_paper.audit_paper(pdir, lambda s, u: '{"results":[]}', None)
             self.assertIn("01-intro:2", audit_paper._prior_unverified_ids(pdir))
 
+    def test_reports_do_not_share_mutable_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = _make_prose_paper(Path(tmp))
+            first = audit_paper.audit_paper(pdir, lambda s, u: '{"results":[]}', None)["verification"]
+            for key in ("calls", "missing", "residual_blocking"):
+                first[key].append("leaked")
+            first["canary"]["detail"].append("leaked")
+            second = audit_paper.audit_paper(pdir, lambda s, u: '{"results":[]}', None)["verification"]
+            self.assertNotIn("leaked", json.dumps(second))
+
     def test_unresolved_primary_pack_cannot_be_resubmitted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pdir = _make_prose_paper(Path(tmp))

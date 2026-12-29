@@ -798,6 +798,24 @@ def _blocking(res: dict[str, dict]) -> list[dict]:
             if v["status"] == "mismatch" and v["severity"] in BLOCKING]
 
 
+def _merge_canary_retry(results: dict, retried: dict, group: list[dict], canary_ids: set[str],
+                        stats: list[dict], idx: int, new_st: dict) -> None:
+    """Replace a group that missed a canary with its second reading, in place."""
+    for item_id in {it["id"] for it in group}:
+        prev, new = results.get(item_id), retried.get(item_id)
+        # Keep a real item's blocking finding from pass 1 if pass 2 missed it.
+        if (item_id not in canary_ids and prev and prev.get("status") == "mismatch"
+                and prev.get("severity") in BLOCKING and (not new or new.get("status") == "ok")):
+            continue
+        results.pop(item_id, None)
+        if new is not None:
+            results[item_id] = new
+    prev_st = stats[idx]
+    stats[idx] = {"items": new_st["items"], "calls": prev_st["calls"] + new_st["calls"],
+                  "errors": prev_st["errors"] + new_st["errors"], "missing": new_st["missing"],
+                  "seconds": round(prev_st["seconds"] + new_st["seconds"], 2), "canary_retried": True}
+
+
 def run_cross_verification(items, results, changed_ids, llm, glossary: list | None = None, seed: int = 42,
                            priority_ids: list[str] | None = None) -> dict:
     selected = select_verification_items(items, results, changed_ids, seed, priority_ids=priority_ids)
@@ -824,25 +842,7 @@ def run_cross_verification(items, results, changed_ids, llm, glossary: list | No
         if retry_indices:
             retried_res, retried_stats = _verify_groups([groups[idx] for idx in retry_indices], llm, glossary_list)
             for pos, idx in enumerate(retry_indices):
-                for item_id in {it["id"] for it in groups[idx]}:
-                    prev_r = raw_res.get(item_id)
-                    new_r = retried_res.get(item_id)
-                    if (item_id not in v_canary_ids and prev_r and prev_r.get("status") == "mismatch"
-                            and prev_r.get("severity") in BLOCKING
-                            and (not new_r or new_r.get("status") == "ok")):
-                        continue
-                    raw_res.pop(item_id, None)
-                    if new_r is not None:
-                        raw_res[item_id] = new_r
-                prev_st, new_st = group_stats[idx], retried_stats[pos]
-                group_stats[idx] = {
-                    "items": new_st["items"],
-                    "calls": prev_st["calls"] + new_st["calls"],
-                    "errors": prev_st["errors"] + new_st["errors"],
-                    "missing": new_st["missing"],
-                    "seconds": round(prev_st["seconds"] + new_st["seconds"], 2),
-                    "canary_retried": True,
-                }
+                _merge_canary_retry(raw_res, retried_res, groups[idx], v_canary_ids, group_stats, idx, retried_stats[pos])
             v_canary = score_canaries(v_manifest, raw_res)
 
     real_res = {k: v for k, v in raw_res.items() if k not in v_canary_ids}
@@ -997,6 +997,104 @@ def write_stamp(
     return out
 
 
+def _glossary_pairs(paper_dir: Path, items: list[dict]) -> list[tuple[str, str]]:
+    terms, _ = load_glossary_data(paper_dir / "rebuild/glossary.json")
+    corpus = "\n".join(it["en"] for it in items)
+    return [(t["en"], t["ja"]) for t in terms if t["ja"] and term_matches(t["en"], corpus)]
+
+
+def _not_verified(reason: str = "no verifier") -> dict:
+    return {"ran": False, "reason": reason, "residual_blocking": [], "missing": [], "calls": [],
+            "canary": {"canary_recall": None, "planted": 0, "detail": []}, "canary_recall": None}
+
+
+def _verifier_verdict(ver: dict) -> tuple[bool, bool]:
+    """(canary_failed, cross_ok): the one rule for whether a verification pass counts."""
+    if not ver["ran"]:
+        return False, False
+    planted, recall = (ver.get("canary") or {}).get("planted", 0), ver.get("canary_recall")
+    canary_failed = planted > 0 and recall != 1.0
+    return canary_failed, planted > 0 and not canary_failed and not ver["residual_blocking"] and not ver["missing"]
+
+
+def _apply_primary_results(paper_dir: Path, collected: dict, all_results: dict[str, dict], canary: dict,
+                           canary_ids: set[str], missing: list[str], *, apply_minor: bool, dry_run: bool) -> dict:
+    """Patch the paper from primary results and list what stays open, whoever produced the results."""
+    results = {k: v for k, v in all_results.items() if k not in canary_ids}
+    # A failed canary run is untrustworthy: report its patches but never write them.
+    write_blocked = dry_run or canary["canary_recall"] != 1.0
+    patched = apply_patches(paper_dir, collected["items"], results, canary_ids, apply_minor, write_blocked)
+    rejected_ids = {x["id"] for x in patched["rejected_patches"]}
+    changed_ids = set(patched["changed_ids"])
+    unresolved = [{"id": k, "severity": x["severity"], "issue": x["issue"]} for k, x in results.items()
+                  if x["status"] == "mismatch" and x["severity"] in BLOCKING
+                  and (k in rejected_ids or k not in changed_ids)]
+    return {"results": results, "patched": patched, "write_blocked": write_blocked, "unresolved": unresolved,
+            "missing": [i for i in missing if i not in canary_ids], "canary": canary}
+
+
+def _primary_clean(collected: dict, outcome: dict) -> bool:
+    return (not outcome["unresolved"] and not outcome["missing"] and not collected["mechanical_errors"]
+            and outcome["canary"]["canary_recall"] == 1.0)
+
+
+def _build_report(paper_dir: Path, collected: dict, outcome: dict, *, started: float, dry_run: bool, passed: bool,
+                  carry_ids: list[str], shards: list[dict], calls: list[dict], verification: dict,
+                  repairs: list[dict], **extra) -> dict:
+    canary, patched, ran = outcome["canary"], outcome["patched"], verification["ran"]
+    costs = [c["cost_usd"] for c in calls if c.get("cost_usd") is not None]
+    return {
+        **extra,
+        "carry_ids": carry_ids,
+        "paper_dir": str(paper_dir), "date": str(date.today()), "dry_run": dry_run, "passed": passed,
+        "patches_withheld": outcome["write_blocked"] and not dry_run,
+        "metrics": {
+            "total_seconds": round(time.monotonic() - started, 2),
+            "shard_seconds": [x["seconds"] for x in shards],
+            "total_items": len(collected["items"]), "skipped_non_prose": len(collected["skipped_non_prose"]),
+            "detected_mismatches": sum(x["status"] == "mismatch" for x in outcome["results"].values()),
+            "applied_patches": len(patched["applied"]), "rejected_patches": len(patched["rejected_patches"]),
+            "canary_planted": canary["planted"], "canary_recall": canary["canary_recall"],
+            "verifier_canary_planted": (verification.get("canary") or {}).get("planted", 0) if ran else None,
+            "verifier_canary_recall": verification.get("canary_recall") if ran else None,
+            "cross_residual_blocking": len(verification["residual_blocking"]) if ran else None,
+            "input_tokens": sum(c.get("input_tokens") or 0 for c in calls),
+            "output_tokens": sum(c.get("output_tokens") or 0 for c in calls),
+            "tokens_estimated": any(c.get("tokens_estimated") for c in calls),
+            "cost_usd": round(sum(costs), 4) if costs else None,
+        },
+        "skipped_non_prose": collected["skipped_non_prose"], "mechanical_errors": collected["mechanical_errors"],
+        "canary": canary, "results": list(outcome["results"].values()), "applied": patched["applied"],
+        "rejected_patches": patched["rejected_patches"], "unresolved": outcome["unresolved"],
+        "missing_ids": outcome["missing"], "shards": shards, "verification": verification,
+        "repair_rounds": repairs, "stamp": None,
+    }
+
+
+def _still_unverified(cleared: bool, *id_lists) -> list[str]:
+    """`carry_ids`: edited paragraphs that no qualified verifier from another vendor has passed yet."""
+    return [] if cleared else list(dict.fromkeys(i for ids in id_lists for i in ids or []))
+
+
+def _save_report(paper_dir: Path, report: dict, *, write: bool = True) -> None:
+    out = paper_dir / "_scratch/audit-pack/audit_report_v2.json"
+    if write:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(out, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    report["report_file"] = str(out)
+
+
+def _stamp_if_mechanically_ok(paper_dir: Path, cross_ok: bool, reviewers: list[str], **identity) -> dict:
+    from verify_v2 import verify_paper  # heavy imports (PDF, renderers) only when stamping
+    try:
+        mechanical = verify_paper(paper_dir, strict=True)
+    except Exception as exc:
+        mechanical = {"ok": False, "errors": [f"{type(exc).__name__}: {exc}"[:800]]}
+    if not mechanical["ok"]:
+        return {"skipped": "mechanical verify failed", "errors": mechanical["errors"]}
+    return write_stamp(paper_dir, cross_ok, reviewers, **identity)
+
+
 def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: int = 42, apply_minor: bool = False,
                 dry_run: bool = False, stamp: bool = False, reviewers: list[str] | None = None,
                 max_repair_rounds: int = 1, identities: dict | None = None) -> dict:
@@ -1007,9 +1105,7 @@ def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: i
     item_ids = {it["id"] for it in items}
     # Paragraphs edited by an earlier audit that no other vendor has checked yet.
     carry_ids = [cid for cid in _prior_unverified_ids(paper_dir) if cid in item_ids]
-    terms, _ = load_glossary_data(paper_dir / "rebuild/glossary.json")
-    corpus = "\n".join(it["en"] for it in items)
-    glossary = [(t["en"], t["ja"]) for t in terms if t["ja"] and term_matches(t["en"], corpus)]
+    glossary = _glossary_pairs(paper_dir, items)
 
     batch, manifest = inject_canaries(items, seed=seed)
     groups = make_shards(batch, shards) if batch else []
@@ -1023,53 +1119,22 @@ def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: i
             retried = _run_shard_groups([groups[idx] for idx in retry_indices], llm, glossary=glossary,
                                         max_workers=len(retry_indices))
             for pos, idx in enumerate(retry_indices):
-                old_ids = {it["id"] for it in groups[idx]}
-                for item_id in old_ids:
-                    prev_res = primary["results"].get(item_id)
-                    new_res = retried["results"].get(item_id)
-                    # Keep a real item's blocking finding from pass 1 if pass 2 missed it.
-                    if (item_id not in canary_ids and prev_res and prev_res.get("status") == "mismatch"
-                            and prev_res.get("severity") in BLOCKING
-                            and (not new_res or new_res.get("status") == "ok")):
-                        continue
-                    primary["results"].pop(item_id, None)
-                    if new_res is not None:
-                        primary["results"][item_id] = new_res
-                prev_st, new_st = primary["shards"][idx], retried["shards"][pos]
-                primary["shards"][idx] = {
-                    "items": new_st["items"],
-                    "calls": prev_st["calls"] + new_st["calls"],
-                    "errors": prev_st["errors"] + new_st["errors"],
-                    "missing": new_st["missing"],
-                    "seconds": round(prev_st["seconds"] + new_st["seconds"], 2),
-                    "canary_retried": True,
-                }
+                _merge_canary_retry(primary["results"], retried["results"], groups[idx], canary_ids,
+                                    primary["shards"], idx, retried["shards"][pos])
             primary["missing"] = [i for s in primary["shards"] for i in s["missing"]]
             canary = score_canaries(manifest, primary["results"])
-    results = {k: v for k, v in primary["results"].items() if k not in canary_ids}
-    # A failed canary run is untrustworthy: report its patches but never write them.
-    write_blocked = dry_run or canary["canary_recall"] != 1.0
-    patched = apply_patches(paper_dir, items, results, canary_ids, apply_minor, write_blocked)
+    outcome = _apply_primary_results(paper_dir, collected, primary["results"], canary, canary_ids,
+                                     primary["missing"], apply_minor=apply_minor, dry_run=dry_run)
+    results, patched, write_blocked = outcome["results"], outcome["patched"], outcome["write_blocked"]
 
-    rejected_ids = {r["id"] for r in patched["rejected_patches"]}
-    changed_ids = set(patched["changed_ids"])
-    unresolved = [{"id": k, "severity": r["severity"], "issue": r["issue"]} for k, r in results.items()
-                  if r["status"] == "mismatch" and r["severity"] in BLOCKING
-                  and (k in rejected_ids or k not in changed_ids)]
-    missing = [i for i in primary["missing"] if i not in canary_ids]
-
-    verification = {"ran": False, "reason": "no verifier", "residual_blocking": [], "missing": [], "calls": [],
-                    "canary": {"canary_recall": None, "planted": 0, "detail": []}, "canary_recall": None}
+    verification = _not_verified()
     if verifier is not None:
         verification = run_cross_verification(
             items, results, list(dict.fromkeys([*carry_ids, *patched["changed_ids"]])), verifier, glossary, seed,
             priority_ids=_manual_edited_ids(paper_dir, items),
         )
 
-    v_planted = (verification.get("canary") or {}).get("planted", 0)
-    v_recall = verification.get("canary_recall")
-    verifier_canary_failed = bool(verification["ran"] and v_planted > 0 and v_recall != 1.0)
-    verifier_canary_passed = (not verification["ran"]) or (v_planted > 0 and v_recall == 1.0)
+    verifier_canary_failed, _ = _verifier_verdict(verification)
 
     repairs: list[dict] = []
     while (verifier is not None and not verifier_canary_failed
@@ -1077,18 +1142,15 @@ def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: i
         rnd = run_repair_round(paper_dir, items, verification["residual_blocking"], llm, verifier, glossary, write_blocked)
         repairs.append({"round": len(repairs) + 1, **rnd})
         verification["residual_blocking"] = rnd["residual_blocking"]
-        unresolved = [u for u in unresolved if u["id"] not in rnd["cleared_ids"]]
+        outcome["unresolved"] = [u for u in outcome["unresolved"] if u["id"] not in rnd["cleared_ids"]]
         if not rnd["changed_ids"]:
             break
 
     primary_calls = [c for s in primary["shards"] for c in s["calls"]]
     verifier_calls = list(verification["calls"])
     calls = primary_calls + verifier_calls + [c for r in repairs for c in r["calls"]]
-    costs = [c["cost_usd"] for c in calls if c.get("cost_usd") is not None]
-    cross_ok = (verification["ran"] and verifier_canary_passed
-                and not verification["residual_blocking"] and not verification["missing"])
-    passed = (not unresolved and not missing and not collected["mechanical_errors"]
-              and canary["canary_recall"] == 1.0 and not verifier_canary_failed
+    _, cross_ok = _verifier_verdict(verification)
+    passed = (_primary_clean(collected, outcome) and not verifier_canary_failed
               and not verification["residual_blocking"]
               and not (verification["ran"] and verification["missing"]))
     stamp_id = dict(identities or {})
@@ -1112,51 +1174,17 @@ def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: i
             eff_reviewers[1] = f"{stamp_id['verifier_llm']}:{stamp_id['verifier_model']}"
     qualified = _cross_vendor_qualified(eff_reviewers, **stamp_id)[0]
     # Same bar as `high`: a lightweight or unidentified verifier must not clear edited paragraphs.
-    if passed and cross_ok and qualified and not dry_run:
-        unverified_ids: list[str] = []
-    else:
-        unverified_ids = list(dict.fromkeys(
-            [*carry_ids, *patched["changed_ids"], *(i for r in repairs for i in r["changed_ids"])]))
-    report = {
-        "carry_ids": unverified_ids,
-        "paper_dir": str(paper_dir), "date": str(date.today()), "dry_run": dry_run, "passed": passed, "patches_withheld": write_blocked and not dry_run,
-        "metrics": {
-            "total_seconds": round(time.monotonic() - started, 2),
-            "shard_seconds": [s["seconds"] for s in primary["shards"]],
-            "total_items": len(items), "skipped_non_prose": len(collected["skipped_non_prose"]),
-            "detected_mismatches": sum(r["status"] == "mismatch" for r in results.values()),
-            "applied_patches": len(patched["applied"]), "rejected_patches": len(patched["rejected_patches"]),
-            "canary_planted": canary["planted"], "canary_recall": canary["canary_recall"],
-            "verifier_canary_planted": v_planted if verification["ran"] else None,
-            "verifier_canary_recall": v_recall if verification["ran"] else None,
-            "cross_residual_blocking": len(verification["residual_blocking"]) if verification["ran"] else None,
-            "input_tokens": sum(c.get("input_tokens") or 0 for c in calls),
-            "output_tokens": sum(c.get("output_tokens") or 0 for c in calls),
-            "tokens_estimated": any(c.get("tokens_estimated") for c in calls),
-            "cost_usd": round(sum(costs), 4) if costs else None,
-        },
-        "skipped_non_prose": collected["skipped_non_prose"], "mechanical_errors": collected["mechanical_errors"],
-        "canary": canary, "results": list(results.values()), "applied": patched["applied"],
-        "rejected_patches": patched["rejected_patches"], "unresolved": unresolved, "missing_ids": missing,
-        "shards": primary["shards"], "verification": verification, "repair_rounds": repairs, "stamp": None,
-    }
+    carried = _still_unverified(passed and cross_ok and qualified and not dry_run,
+                                carry_ids, patched["changed_ids"], *(x["changed_ids"] for x in repairs))
+    report = _build_report(paper_dir, collected, outcome, started=started, dry_run=dry_run, passed=passed,
+                           carry_ids=carried, shards=primary["shards"], calls=calls, verification=verification,
+                           repairs=repairs)
     if stamp and passed and not dry_run:
-        from verify_v2 import verify_paper  # heavy imports (PDF, renderers) only when stamping
-        try:
-            mechanical = verify_paper(paper_dir, strict=True)
-        except Exception as exc:
-            mechanical = {"ok": False, "errors": [f"{type(exc).__name__}: {exc}"[:800]]}
-        if mechanical["ok"]:
-            report["stamp"] = write_stamp(paper_dir, cross_ok, eff_reviewers, **stamp_id)
-        else:
-            report["stamp"] = {"skipped": "mechanical verify failed", "errors": mechanical["errors"]}
-    out = paper_dir / "_scratch/audit-pack/audit_report_v2.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(out, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        report["stamp"] = _stamp_if_mechanically_ok(paper_dir, cross_ok, eff_reviewers, **stamp_id)
+    _save_report(paper_dir, report)
     if not dry_run:
         # Older external packs are superseded; removed only now so their IDs survive a crash before the report exists.
         _discard_external_packs(paper_dir)
-    report["report_file"] = str(out)
     return report
 
 
@@ -1387,9 +1415,7 @@ def emit_primary_pack(
     items = collected["items"]
     if not items:
         raise RuntimeError("cannot emit primary pack: no auditable items found")
-    terms, _ = load_glossary_data(paper_dir / "rebuild/glossary.json")
-    corpus = "\n".join(it["en"] for it in items)
-    glossary = [(t["en"], t["ja"]) for t in terms if t["ja"] and term_matches(t["en"], corpus)]
+    glossary = _glossary_pairs(paper_dir, items)
 
     batch, manifest = inject_canaries(items, seed=seed)
     eff_shards = max(2, shards) if len(items) >= 2 else 1
@@ -1406,12 +1432,7 @@ def emit_primary_pack(
     pack_dir = paper_dir / "_scratch/audit-pack"
     primary_dir = pack_dir / "primary"
     primary_dir.mkdir(parents=True, exist_ok=True)
-    for stale_name in ("verify_state.json", "verify_payload.txt", "primary_state.json"):
-        stale_p = pack_dir / stale_name
-        if stale_p.is_file():
-            stale_p.unlink()
-    for old_f in primary_dir.glob("shard_*.txt"):
-        old_f.unlink()
+    _discard_external_packs(paper_dir)
 
     shard_meta: list[dict] = []
     shard_files: list[str] = []
@@ -1535,85 +1556,24 @@ def apply_primary_replies(
         })
 
     collected = collect_audit_items(paper_dir)
-    items = collected["items"]
     manifest = state.get("manifest") or []
     canary_ids = {m["id"] for m in manifest}
     canary = score_canaries(manifest, all_results)
-    results = {k: v for k, v in all_results.items() if k not in canary_ids}
-    write_blocked = dry_run or canary["canary_recall"] != 1.0
-    patched = apply_patches(paper_dir, items, results, canary_ids, apply_minor, write_blocked)
-
-    rejected_ids = {r["id"] for r in patched["rejected_patches"]}
-    changed_ids = set(patched["changed_ids"])
-    unresolved = [{"id": k, "severity": r["severity"], "issue": r["issue"]} for k, r in results.items()
-                  if r["status"] == "mismatch" and r["severity"] in BLOCKING
-                  and (k in rejected_ids or k not in changed_ids)]
-    missing = [i for s in shard_reports for i in s["missing"] if i not in canary_ids]
-    missing_canaries = [m["id"] for m in manifest if m["id"] not in all_results]
-
-    passed = (
-        not unresolved
-        and not missing
-        and not missing_canaries
-        and not collected["mechanical_errors"]
-        and canary["canary_recall"] == 1.0
+    outcome = _apply_primary_results(paper_dir, collected, all_results, canary, canary_ids,
+                                     [i for x in shard_reports for i in x["missing"]],
+                                     apply_minor=apply_minor, dry_run=dry_run)
+    passed = _primary_clean(collected, outcome)
+    report = _build_report(
+        paper_dir, collected, outcome, started=started, dry_run=dry_run, passed=passed,
+        carry_ids=_still_unverified(False, state.get("carry_ids"), outcome["patched"]["changed_ids"]),
+        shards=shard_reports, calls=[],
+        verification=_not_verified("external primary only"), repairs=[],
+        external_primary=True, primary_llm=eff_llm, primary_model=eff_model,
     )
-    report = {
-        "paper_dir": str(paper_dir),
-        "date": str(date.today()),
-        "dry_run": dry_run,
-        "external_primary": True,
-        "primary_llm": eff_llm,
-        "primary_model": eff_model,
-        "carry_ids": list(dict.fromkeys([*(state.get("carry_ids") or []), *patched["changed_ids"]])),
-        "passed": passed,
-        "patches_withheld": write_blocked and not dry_run,
-        "metrics": {
-            "total_seconds": round(time.monotonic() - started, 2),
-            "shard_seconds": [0.0 for _ in shard_reports],
-            "total_items": len(items),
-            "skipped_non_prose": len(collected["skipped_non_prose"]),
-            "detected_mismatches": sum(r["status"] == "mismatch" for r in results.values()),
-            "applied_patches": len(patched["applied"]),
-            "rejected_patches": len(patched["rejected_patches"]),
-            "canary_planted": canary["planted"],
-            "canary_recall": canary["canary_recall"],
-            "verifier_canary_planted": None,
-            "verifier_canary_recall": None,
-            "cross_residual_blocking": None,
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "tokens_estimated": False,
-            "cost_usd": None,
-        },
-        "skipped_non_prose": collected["skipped_non_prose"],
-        "mechanical_errors": collected["mechanical_errors"],
-        "canary": canary,
-        "results": list(results.values()),
-        "applied": patched["applied"],
-        "rejected_patches": patched["rejected_patches"],
-        "unresolved": unresolved,
-        "missing_ids": missing,
-        "shards": shard_reports,
-        "verification": {"ran": False, "reason": "external primary only", "residual_blocking": [],
-                         "missing": [], "calls": [],
-                         "canary": {"canary_recall": None, "planted": 0, "detail": []}, "canary_recall": None},
-        "repair_rounds": [],
-        "stamp": None,
-    }
-    report_path = pack_dir / "audit_report_v2.json"
-    if not dry_run:
-        atomic_write_text(report_path, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
-    report["report_file"] = str(report_path)
-
+    _save_report(paper_dir, report, write=not dry_run)
     if not dry_run:
         # The report just written reveals the canaries, so the same pack must never be answered again.
-        if state_path.is_file():
-            state_path.unlink()
-        for sh in shards_meta:
-            sp = Path(sh["payload"])
-            if sp.is_file():
-                sp.unlink()
+        _discard_external_packs(paper_dir)
     pack_info = None
     if passed and not dry_run:
         if emit_verify:
@@ -1649,9 +1609,7 @@ def emit_verification_pack(
         raise RuntimeError(f"cannot emit verify pack with mechanical errors: {collected['mechanical_errors']}")
     items = collected["items"]
     item_ids = {it["id"] for it in items}
-    terms, _ = load_glossary_data(paper_dir / "rebuild/glossary.json")
-    corpus = "\n".join(it["en"] for it in items)
-    glossary = [(t["en"], t["ja"]) for t in terms if t["ja"] and term_matches(t["en"], corpus)]
+    glossary = _glossary_pairs(paper_dir, items)
 
     prev_results = {r["id"]: r for r in report.get("results", [])}
     changed_ids = list(dict.fromkeys(
@@ -1858,10 +1816,6 @@ def apply_verification_reply(
 
     v_planted = v_canary["planted"]
     v_recall = v_canary["canary_recall"]
-    verifier_canary_passed = v_planted > 0 and v_recall == 1.0 and not missing_canaries
-    cross_ok = verifier_canary_passed and not residual_blocking and not missing_real
-    passed = cross_ok and not collected["mechanical_errors"]
-
     verification = {
         "ran": True,
         "external": True,
@@ -1877,6 +1831,8 @@ def apply_verification_reply(
         "errors": [],
         "seconds": 0.0,
     }
+    _, cross_ok = _verifier_verdict(verification)
+    passed = cross_ok and not collected["mechanical_errors"]
 
     report_path = pack_dir / "audit_report_v2.json"
     if report_path.is_file():
@@ -1888,14 +1844,11 @@ def apply_verification_reply(
             "unresolved": [],
             "missing_ids": [],
         }
-    if passed and resolved_mode == "cross":
-        still_unverified: list[str] = []
-    else:
-        still_unverified = list(dict.fromkeys([*(report.get("carry_ids") or []), *(state.get("changed_ids") or [])]))
     report.update(
         date=str(date.today()),
         dry_run=dry_run,
-        carry_ids=still_unverified,
+        carry_ids=_still_unverified(passed and resolved_mode == "cross",
+                                    report.get("carry_ids"), state.get("changed_ids")),
         passed=passed,
         mechanical_errors=collected["mechanical_errors"],
         verification=verification,
@@ -1908,35 +1861,21 @@ def apply_verification_reply(
 
     stamp_res = None
     if stamp and passed and not dry_run:
-        from verify_v2 import verify_paper
-        try:
-            mechanical = verify_paper(paper_dir, strict=True)
-        except Exception as exc:
-            mechanical = {"ok": False, "errors": [f"{type(exc).__name__}: {exc}"[:800]]}
-        if mechanical["ok"]:
-            reviewers = [
-                f"{primary_llm}:{primary_model or 'default'}",
-                f"{verifier_llm}:{verifier_model or 'default'}",
-            ]
-            stamp_res = write_stamp(
-                paper_dir,
-                cross_ok=(resolved_mode == "cross" and cross_ok),
-                reviewers=reviewers,
-                llm=primary_llm,
-                model=primary_model,
-                verifier_llm=verifier_llm,
-                verifier_model=verifier_model,
-                require_resolved_models=(resolved_mode == "cross"),
-                observed_lightweight=primary_lightweight,
-                external_verifier=True,
-                external_primary=bool(state.get("external_primary")),
-            )
-        else:
-            stamp_res = {"skipped": "mechanical verify failed", "errors": mechanical["errors"]}
+        stamp_res = _stamp_if_mechanically_ok(
+            paper_dir,
+            resolved_mode == "cross",
+            [f"{primary_llm}:{primary_model or 'default'}", f"{verifier_llm}:{verifier_model or 'default'}"],
+            llm=primary_llm,
+            model=primary_model,
+            verifier_llm=verifier_llm,
+            verifier_model=verifier_model,
+            require_resolved_models=(resolved_mode == "cross"),
+            observed_lightweight=primary_lightweight,
+            external_verifier=True,
+            external_primary=bool(state.get("external_primary")),
+        )
     report["stamp"] = stamp_res
-    if not dry_run:
-        atomic_write_text(report_path, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
-    report["report_file"] = str(report_path)
+    _save_report(paper_dir, report, write=not dry_run)
 
     stamp_failed = bool(stamp_res and stamp_res.get("skipped"))
     if stamp and passed and not dry_run and not stamp_failed:

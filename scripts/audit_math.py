@@ -978,6 +978,16 @@ def _normalize_reuse_cache_models(reuse_cache_models: list[str] | None) -> list[
     return out
 
 
+def _resolve_models(model: str | None, reuse_cache_models: list[str] | None,
+                    settings: dict | None) -> tuple[str, list[str], list[str]]:
+    """(model that reads, models whose cache may be reused, cache lookup order); lightweight models are refused."""
+    resolved = resolve_audit_math_model(model, settings=settings)
+    if platform_config.is_lightweight_model(resolved):
+        raise ValueError(f"audit-math refuses lightweight model {resolved!r}; configure Sonnet or Opus")
+    reuse = _normalize_reuse_cache_models(reuse_cache_models)
+    return resolved, reuse, [resolved, *(m for m in reuse if m != resolved)]
+
+
 def _lookup_cache(cache_store: dict[str, dict], pdf_sha256: str, models: list[str], it: dict) -> tuple[dict, str] | None:
     for m in models:
         cached = cache_store.get(_cache_key(pdf_sha256, m, it))
@@ -1106,6 +1116,123 @@ def _confirm_proposed(
     return [f for f in proposed if f["id"] in confirmed_ids]
 
 
+def _split_cached(items: list[dict], cache_store: dict, pdf_sha256: str, lookup_models: list[str],
+                  use_cache: bool) -> tuple[dict[str, dict], dict[str, str], list[dict]]:
+    """Number the items m001.. and return (cached replies, model that produced each, items still to read)."""
+    replies: dict[str, dict] = {}
+    model_by_id: dict[str, str] = {}
+    pending: list[dict] = []
+    for n, it in enumerate(items, 1):
+        it["id"] = f"m{n:03d}"
+        hit = _lookup_cache(cache_store, pdf_sha256, lookup_models, it) if use_cache else None
+        if hit is None:
+            pending.append(it)
+        else:
+            replies[it["id"]] = {**hit[0], "id": it["id"]}
+            model_by_id[it["id"]] = hit[1]
+    return replies, model_by_id, pending
+
+
+def _with_canary_batch(items: list[dict], pending: list[dict]) -> tuple[list[dict], list[list[dict]]]:
+    """Canaries are read in their own batch (mixed with a few real items) so they never share a call
+    with the originals they were copied from."""
+    canaries = make_canaries(items)
+    refs = {c["ref"] for c in canaries}
+    pages = {c["page"] for c in canaries}
+    fillers = [{k: v for k, v in it.items() if k != "id"} for it in items
+               if it["page"] in pages and it["ref"] not in refs][:5]
+    canary_batch = sorted(canaries + fillers, key=lambda it: (it["page"], it["ref"]))
+    return canaries, make_batches(pending) + ([canary_batch] if canary_batch else [])
+
+
+def _score_canaries(items: list[dict], canaries: list[dict], replies: dict[str, dict]) -> tuple[list, float | None, bool]:
+    """(detail, recall, trusted). Without canaries a paper that has formulas is not trusted."""
+    detail = [{"mutation": c["mutation"], "page": c["page"], "original": c["original"], "planted": c["latex"],
+               "detected": verdict(replies.get(c["id"])) == "mismatch",
+               "note": (replies.get(c["id"]) or {}).get("diff_note", "")} for c in canaries]
+    recall = (sum(d["detected"] for d in detail) / len(detail)) if detail else None
+    has_formulas = any(it["kind"] in ("EQ", "IM") for it in items)
+    return detail, recall, (not has_formulas) or (recall is not None and recall >= MIN_CANARY_RECALL)
+
+
+def _symbol_suspects(items: list[dict], replies: dict[str, dict]) -> tuple[set[str], list[dict]]:
+    """A glyph misread once by the transcriber tends to recur, and the reader tends to wave the
+    repeats through: re-read every other use of a replaced symbol with that fact as a hint."""
+    swaps: set[str] = set()
+    for it in items:
+        r = replies.get(it["id"]) or {}
+        if verdict(r or None) == "mismatch" and r.get("fixed_latex"):
+            swaps |= symbol_swaps(it["latex"], str(r["fixed_latex"]))
+    suspects = []
+    for it in items:
+        shared = swaps & set(_TOKEN.findall(it["latex"]))
+        if it["kind"] in ("EQ", "IM") and verdict(replies.get(it["id"])) == "ok" and shared:
+            hint = f"elsewhere in this paper {', '.join(sorted(shared))} was a wrong symbol; compare that glyph shape"
+            suspects.append({**it, "flags": [*it["flags"], hint]})
+    return swaps, suspects
+
+
+def _merge_reread(replies: dict[str, dict], ids, reread: dict[str, dict]) -> None:
+    """An item that was sent back but not answered becomes unresolved instead of keeping its earlier `ok`."""
+    for iid in ids:
+        if iid in reread:
+            replies[iid] = reread[iid]
+        else:
+            replies.pop(iid, None)
+
+
+def _second_reading(proposed: list[dict]) -> list[dict]:
+    """Items for a second, independent reading of every replacement before it is written."""
+    return [{**{k: v for k, v in f.items() if k not in ("id", "new", "note", "latex")},
+             "latex": f["new"], "from": f["id"]} for f in proposed]
+
+
+def _report_head(model: str, data: dict) -> dict:
+    items = data["items"]
+    return {"mode": "vision", "model": model, "items": len(items),
+            "item_kinds": dict(Counter(it["kind"] for it in items)), "pages": sorted({it["page"] for it in items}),
+            "census_flagged": data["census_flagged"], "unlocated": data["unlocated"]}
+
+
+def _finish_audit(paper_dir: Path, data: dict, items: list[dict], *, model: str, trusted: bool, recall: float | None,
+                  stamp_recall: float | None, detail: list[dict], confirmed: list[dict], unresolved: list[dict],
+                  erratum: list[dict], swaps, suspect_refs: list[str], cached_hits: int,
+                  cached_model_by_id: dict[str, str], started: float, calls: list[dict], call_errors: list,
+                  external_pack: bool = False) -> dict:
+    """Write confirmed fixes, the stamp and the report. The only place that decides whether an audit passed."""
+    applied: list[dict] = []
+    if trusted and confirmed:
+        applied, failed = apply_fixes(paper_dir, data, confirmed, items)
+        unresolved = unresolved + failed
+    elif confirmed:
+        unresolved = unresolved + [
+            {"kind": f["kind"], "ref": f["ref"], "page": f["page"], "old": f["latex"], "new": f["new"],
+             "reason": "not written: canary recall too low"} for f in confirmed]
+    passed = trusted and not unresolved and not data["unlocated"]
+    external = {"external_pack": True} if external_pack else {}
+    costs = [c["cost_usd"] for c in calls if c.get("cost_usd") is not None]
+    report = {**_report_head(model, {**data, "items": items}), **external, "passed": passed,
+              "seconds": round(time.time() - started, 1), "calls": len(calls), "cached_hits": cached_hits,
+              "input_tokens": sum(c.get("input_tokens", 0) for c in calls),
+              "output_tokens": sum(c.get("output_tokens", 0) for c in calls),
+              "cost_usd": round(sum(costs), 4) if costs else None,
+              "math_canary_recall": round(recall, 3) if recall is not None else None, "canaries": detail,
+              "symbol_sweep": {"symbols": sorted(swaps), "reread": suspect_refs}, "applied": applied,
+              "unresolved": unresolved, "source_erratum_suspects": erratum, "call_errors": call_errors}
+    stamp = {"mode": "vision", "model": model, **external, "passed": passed,
+             "math_canary_recall": recall if recall is not None else stamp_recall,
+             "applied": len(applied), "unresolved": len(unresolved), "unlocated": data["unlocated"]}
+    reused = sorted({m for m in cached_model_by_id.values() if m != model})
+    if reused:
+        stamp["cache_models"] = [model, *reused]
+    _write_stamp(paper_dir, stamp)
+    out = paper_dir / "_scratch/math-audit/report.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(out, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    report["report_file"] = str(out)
+    return report
+
+
 def audit_math(paper_dir: Path, model: str | None = None, vision=None, dry_run: bool = False,
                workers: int = 3, compiler=None, use_cache: bool = True, *, settings: dict | None = None,
                reuse_cache_models: list[str] | None = None) -> dict:
@@ -1113,11 +1240,7 @@ def audit_math(paper_dir: Path, model: str | None = None, vision=None, dry_run: 
     paper_dir = Path(paper_dir).resolve()
     if is_tex_source(paper_dir):
         return verify_tex_tags(paper_dir, dry_run)
-    model = resolve_audit_math_model(model, settings=settings)
-    if platform_config.is_lightweight_model(model):
-        raise ValueError(f"audit-math refuses lightweight model {model!r}; configure Sonnet or Opus")
-    reuse_models = _normalize_reuse_cache_models(reuse_cache_models)
-    lookup_models = [model, *(m for m in reuse_models if m != model)]
+    model, _, lookup_models = _resolve_models(model, reuse_cache_models, settings)
     pdf = find_source_pdf(paper_dir)
     if pdf is None:
         raise RuntimeError("SOURCE.txt does not point to a readable local PDF")
@@ -1125,32 +1248,18 @@ def audit_math(paper_dir: Path, model: str | None = None, vision=None, dry_run: 
     with fitz.open(pdf) as doc:
         data = collect_items(paper_dir, doc)
         items = data["items"]
-        head = {"mode": "vision", "model": model, "items": len(items),
-                "item_kinds": dict(Counter(it["kind"] for it in items)), "pages": sorted({it["page"] for it in items}),
-                "census_flagged": data["census_flagged"], "unlocated": data["unlocated"]}
         if dry_run:
-            return {**head, "passed": False, "dry_run": True}
+            return {**_report_head(model, data), "passed": False, "dry_run": True}
         if vision is None:
             vision = call_claude_vision
         pdf_sha256 = sha256_file(pdf)
-        cache_path, cache_store = _load_cache_store(paper_dir)
+        _, cache_store = _load_cache_store(paper_dir)
 
         reader = Reader(doc, model, vision, workers)
-        replies: dict[str, dict] = {}
-        pending_items: list[dict] = []
-        cached_hits = 0
-        cached_model_by_id: dict[str, str] = {}
-        for it in items:
-            reader.n += 1
-            it["id"] = f"m{reader.n:03d}"
-            hit = _lookup_cache(cache_store, pdf_sha256, lookup_models, it) if use_cache else None
-            if hit is not None:
-                cached, matched_model = hit
-                replies[it["id"]] = {**cached, "id": it["id"]}
-                cached_model_by_id[it["id"]] = matched_model
-                cached_hits += 1
-            else:
-                pending_items.append(it)
+        replies, cached_model_by_id, pending_items = _split_cached(
+            items, cache_store, pdf_sha256, lookup_models, use_cache)
+        cached_hits = len(replies)
+        reader.n = len(items)
 
         all_cached = bool(items) and not pending_items
         stamp_recall = None
@@ -1165,53 +1274,18 @@ def audit_math(paper_dir: Path, model: str | None = None, vision=None, dry_run: 
                         stamp_recall = float(prev_s["math_canary_recall"])
                 except ValueError:
                     pass
-            canaries, detail, recall = [], [], None
+            detail, recall, trusted = [], None, True
         else:
-            canaries = make_canaries(items)
-            # Canaries are read in their own batch (mixed with a few real items) so they never share a call
-            # with the originals they were copied from.
-            refs = {c["ref"] for c in canaries}
-            fillers = [{k: v for k, v in it.items() if k != "id"} for it in items
-                       if it["page"] in {c["page"] for c in canaries} and it["ref"] not in refs][:5]
-            canary_batch = sorted(canaries + fillers, key=lambda it: (it["page"], it["ref"]))
-            batches = make_batches(pending_items) + ([canary_batch] if canary_batch else [])
+            canaries, batches = _with_canary_batch(items, pending_items)
             if batches:
                 replies.update(reader.read(batches))
+            detail, recall, trusted = _score_canaries(items, canaries, replies)
 
-            detail = [{"mutation": c["mutation"], "page": c["page"], "original": c["original"], "planted": c["latex"],
-                       "detected": verdict(replies.get(c["id"])) == "mismatch",
-                       "note": (replies.get(c["id"]) or {}).get("diff_note", "")} for c in canaries]
-            recall = (sum(d["detected"] for d in detail) / len(detail)) if detail else None
-
-        # A glyph misread once by the transcriber tends to recur, and the reader tends to wave the
-        # repeats through: re-read every other use of a replaced symbol with that fact as a hint.
-        swaps: set[str] = set()
-        for it in items:
-            r = replies.get(it["id"]) or {}
-            if verdict(r or None) == "mismatch" and r.get("fixed_latex"):
-                swaps |= symbol_swaps(it["latex"], str(r["fixed_latex"]))
-        suspects = [it for it in items if it["kind"] in ("EQ", "IM") and verdict(replies.get(it["id"])) == "ok"
-                    and swaps & set(_TOKEN.findall(it["latex"]))]
-        for it in suspects:
-            hit = ", ".join(sorted(swaps & set(_TOKEN.findall(it["latex"]))))
-            it["flags"] = it["flags"] + [f"elsewhere in this paper {hit} was a wrong symbol; compare that glyph shape"]
+        swaps, suspects = _symbol_suspects(items, replies)
         swept_ids = {it["id"] for it in suspects}
         if suspects:
-            sweep_replies = reader.read(make_batches(suspects))
-            for it in suspects:
-                iid = it["id"]
-                if iid in sweep_replies:
-                    replies[iid] = sweep_replies[iid]
-                else:
-                    # Failed or empty symbol_sweep call must become unresolved, not inherit stale `ok`.
-                    replies.pop(iid, None)
+            _merge_reread(replies, swept_ids, reader.read(make_batches(suspects)))
 
-        has_formulas = any(it["kind"] in ("EQ", "IM") for it in items)
-        trusted = (
-            all_cached
-            or (not has_formulas)
-            or (bool(detail) and recall is not None and recall >= MIN_CANARY_RECALL)
-        )
         if trusted and items:
             _update_cache_after_run(
                 paper_dir, pdf_sha256, model, items, replies, cached_model_by_id, swept_ids,
@@ -1220,42 +1294,16 @@ def audit_math(paper_dir: Path, model: str | None = None, vision=None, dry_run: 
 
         erratum, unresolved, proposed = _evaluate_replies(paper_dir, items, replies, compiler)
 
-        # Second, independent reading of every replacement before it is written.
-        again = [{**{k: v for k, v in f.items() if k not in ("id", "new", "note", "latex")},
-                  "latex": f["new"], "from": f["id"]} for f in proposed]
+        again = _second_reading(proposed)
         second = reader.read(make_batches(again)) if again else {}
         confirmed = _confirm_proposed(proposed, again, second, erratum, unresolved)
 
-    applied: list[dict] = []
-    if trusted and confirmed:
-        applied, failed = apply_fixes(paper_dir, data, confirmed, items)
-        unresolved += failed
-    elif confirmed:
-        unresolved += [{"kind": f["kind"], "ref": f["ref"], "page": f["page"], "old": f["latex"], "new": f["new"],
-                        "reason": "not written: canary recall too low"} for f in confirmed]
-    passed = trusted and not unresolved and not data["unlocated"]
-    costs = [c["cost_usd"] for c in reader.calls if c.get("cost_usd") is not None]
-    report = {**head, "passed": passed, "seconds": round(time.time() - t0, 1), "calls": len(reader.calls),
-              "cached_hits": cached_hits,
-              "input_tokens": sum(c.get("input_tokens", 0) for c in reader.calls),
-              "output_tokens": sum(c.get("output_tokens", 0) for c in reader.calls),
-              "cost_usd": round(sum(costs), 4) if costs else None,
-              "math_canary_recall": round(recall, 3) if recall is not None else None, "canaries": detail,
-              "symbol_sweep": {"symbols": sorted(swaps), "reread": [f"{s['kind']}:{s['ref']}" for s in suspects]}, "applied": applied,
-              "unresolved": unresolved, "source_erratum_suspects": erratum, "call_errors": reader.errors}
-    stamp_payload = {"mode": "vision", "model": model, "passed": passed,
-                     "math_canary_recall": recall if recall is not None else stamp_recall,
-                     "applied": len(applied), "unresolved": len(unresolved),
-                     "unlocated": data["unlocated"]}
-    reused_used = sorted({m for m in cached_model_by_id.values() if m != model})
-    if reused_used:
-        stamp_payload["cache_models"] = [model, *reused_used]
-    _write_stamp(paper_dir, stamp_payload)
-    out = paper_dir / "_scratch/math-audit/report.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(out, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
-    report["report_file"] = str(out)
-    return report
+    return _finish_audit(
+        paper_dir, data, items, model=model, trusted=trusted, recall=recall, stamp_recall=stamp_recall, detail=detail,
+        confirmed=confirmed, unresolved=unresolved, erratum=erratum, swaps=swaps,
+        suspect_refs=[f"{x['kind']}:{x['ref']}" for x in suspects], cached_hits=cached_hits,
+        cached_model_by_id=cached_model_by_id, started=t0, calls=reader.calls, call_errors=reader.errors,
+    )
 
 
 # ---------------------------------------------------------------- external delegated Vision pack
@@ -1355,11 +1403,7 @@ def emit_math_pack(
     paper_dir = Path(paper_dir).resolve()
     if is_tex_source(paper_dir):
         raise ValueError("--emit-pack only applies to PDF-derived papers")
-    eff_model = resolve_audit_math_model(model, settings=settings)
-    if platform_config.is_lightweight_model(eff_model):
-        raise ValueError(f"audit-math refuses lightweight model {eff_model!r}; configure Sonnet or Opus")
-    reuse_models = _normalize_reuse_cache_models(reuse_cache_models)
-    lookup_models = [eff_model, *(m for m in reuse_models if m != eff_model)]
+    eff_model, reuse_models, lookup_models = _resolve_models(model, reuse_cache_models, settings)
     pdf = find_source_pdf(paper_dir)
     if pdf is None:
         raise RuntimeError("SOURCE.txt does not point to a readable local PDF")
@@ -1370,20 +1414,9 @@ def emit_math_pack(
         pdf_sha256 = sha256_file(pdf)
         _, cache_store = _load_cache_store(paper_dir)
 
-        cached_replies: dict[str, dict] = {}
-        cached_model_by_id: dict[str, str] = {}
-        pending_items: list[dict] = []
-        n = 0
-        for it in items:
-            n += 1
-            it["id"] = f"m{n:03d}"
-            hit = _lookup_cache(cache_store, pdf_sha256, lookup_models, it) if use_cache else None
-            if hit is not None:
-                cached, matched_model = hit
-                cached_replies[it["id"]] = {**cached, "id": it["id"]}
-                cached_model_by_id[it["id"]] = matched_model
-            else:
-                pending_items.append(it)
+        cached_replies, cached_model_by_id, pending_items = _split_cached(
+            items, cache_store, pdf_sha256, lookup_models, use_cache)
+        n = len(items)
 
         all_cached = bool(items) and not pending_items
         if all_cached or not items:
@@ -1391,12 +1424,7 @@ def emit_math_pack(
                              reuse_cache_models=reuse_models)
             return {"pack_emitted": False, "all_cached": all_cached, "report": res}
 
-        canaries = make_canaries(items)
-        refs = {c["ref"] for c in canaries}
-        fillers = [{k: v for k, v in it.items() if k != "id"} for it in items
-                   if it["page"] in {c["page"] for c in canaries} and it["ref"] not in refs][:5]
-        canary_batch = sorted(canaries + fillers, key=lambda it: (it["page"], it["ref"]))
-        batches = make_batches(pending_items) + ([canary_batch] if canary_batch else [])
+        canaries, batches = _with_canary_batch(items, pending_items)
         for b in batches:
             for it in b:
                 if "id" not in it:
@@ -1459,13 +1487,10 @@ def apply_math_pack(
         raise FileNotFoundError(f"pack_state.json not found in {state_path.parent}; run 'audit-math --emit-pack' first")
     state = json.loads(state_path.read_text(encoding="utf-8-sig"))
 
-    eff_model = resolve_audit_math_model(model or state.get("model"), settings=settings)
-    if platform_config.is_lightweight_model(eff_model):
-        raise ValueError(f"audit-math refuses lightweight model {eff_model!r}; configure Sonnet or Opus")
+    eff_model, _, lookup_models = _resolve_models(
+        model or state.get("model"), state.get("reuse_cache_models"), settings)
     if state.get("model") and eff_model != state["model"]:
         raise ValueError(f"--model {eff_model!r} does not match pack_state.json model {state['model']!r}")
-    reuse_models = _normalize_reuse_cache_models(state.get("reuse_cache_models"))
-    lookup_models = [eff_model, *(m for m in reuse_models if m != eff_model)]
 
     if state.get("hashes") != math_audit_hashes(paper_dir):
         raise RuntimeError("paper math inputs changed since --emit-pack; re-run 'audit-math --emit-pack'")
@@ -1553,26 +1578,9 @@ def apply_math_pack(
                     }
 
             # Score canaries before any symbol sweep or confirm round.
-            detail = [{"mutation": c["mutation"], "page": c["page"], "original": c["original"], "planted": c["latex"],
-                       "detected": verdict(replies.get(c["id"])) == "mismatch",
-                       "note": (replies.get(c["id"]) or {}).get("diff_note", "")} for c in canaries]
-            recall = (sum(d["detected"] for d in detail) / len(detail)) if detail else None
-            has_formulas = any(it["kind"] in ("EQ", "IM") for it in items)
-            trusted = (not has_formulas) or (bool(detail) and recall is not None and recall >= MIN_CANARY_RECALL)
-
-            swaps: set[str] = set()
-            for it in items:
-                r = replies.get(it["id"]) or {}
-                if verdict(r or None) == "mismatch" and r.get("fixed_latex"):
-                    swaps |= symbol_swaps(it["latex"], str(r["fixed_latex"]))
-            suspects = [dict(it) for it in items if it["kind"] in ("EQ", "IM")
-                        and verdict(replies.get(it["id"])) == "ok" and swaps & set(_TOKEN.findall(it["latex"]))]
+            _, _, trusted = _score_canaries(items, canaries, replies)
+            swaps, suspects = _symbol_suspects(items, replies)
             if trusted and suspects:
-                for it in suspects:
-                    hit = ", ".join(sorted(swaps & set(_TOKEN.findall(it["latex"]))))
-                    it["flags"] = list(it["flags"]) + [
-                        f"elsewhere in this paper {hit} was a wrong symbol; compare that glyph shape"
-                    ]
                 next_pid = secrets.token_hex(6)
                 pack_dir, next_batches = _write_pack_batches(
                     paper_dir, doc, make_batches(suspects), pack_id=next_pid, round_name="symbol_sweep"
@@ -1598,37 +1606,23 @@ def apply_math_pack(
 
         elif round_name == "symbol_sweep":
             swept_list = list(state.get("swept_ids") or [])
-            for bm in batches_meta:
-                for iid in bm.get("item_ids") or []:
-                    if iid not in swept_list:
-                        swept_list.append(iid)
-                    if iid in round_replies:
-                        replies[iid] = round_replies[iid]
-                    else:
-                        # Missing or empty symbol_sweep answers must become unresolved, not inherit stale `ok`.
-                        replies.pop(iid, None)
+            sent = [iid for bm in batches_meta for iid in bm.get("item_ids") or []]
+            _merge_reread(replies, sent, round_replies)
+            swept_list = list(dict.fromkeys([*swept_list, *sent]))
             state["swept_ids"] = swept_list
 
         elif round_name != "confirm":
             raise RuntimeError(f"unknown pack round in pack_state.json: {round_name!r}")
 
-        detail = [{"mutation": c["mutation"], "page": c["page"], "original": c["original"], "planted": c["latex"],
-                   "detected": verdict(replies.get(c["id"])) == "mismatch",
-                   "note": (replies.get(c["id"]) or {}).get("diff_note", "")} for c in canaries]
-        recall = (sum(d["detected"] for d in detail) / len(detail)) if detail else None
-        has_formulas = any(it["kind"] in ("EQ", "IM") for it in items)
-        trusted = (not has_formulas) or (bool(detail) and recall is not None and recall >= MIN_CANARY_RECALL)
+        detail, recall, trusted = _score_canaries(items, canaries, replies)
 
         if round_name != "confirm":
             erratum, unresolved, proposed = _evaluate_replies(paper_dir, items, replies, compiler)
             if trusted and proposed:
-                again = []
-                for f in proposed:
+                again = _second_reading(proposed)
+                for a in again:
                     n += 1
-                    again.append({
-                        **{k: v for k, v in f.items() if k not in ("id", "new", "note", "latex")},
-                        "id": f"m{n:03d}", "latex": f["new"], "from": f["id"],
-                    })
+                    a["id"] = f"m{n:03d}"
                 next_pid = secrets.token_hex(6)
                 pack_dir, next_batches = _write_pack_batches(
                     paper_dir, doc, make_batches(again), pack_id=next_pid, round_name="confirm"
@@ -1648,10 +1642,7 @@ def apply_math_pack(
                     "batches": [b["file"] for b in next_batches],
                     "items": len(again),
                 }
-            confirmed = []
-            if not trusted and proposed:
-                unresolved += [{"kind": f["kind"], "ref": f["ref"], "page": f["page"], "old": f["latex"],
-                                "new": f["new"], "reason": "not written: canary recall too low"} for f in proposed]
+            confirmed = proposed  # empty here unless the canaries failed, and then nothing is written
         else:
             erratum, unresolved, _ = _evaluate_replies(paper_dir, items, replies, compiler)
             proposed = state.get("proposed") or []
@@ -1666,32 +1657,12 @@ def apply_math_pack(
             lookup_models=lookup_models,
         )
 
-    applied: list[dict] = []
-    if trusted and confirmed:
-        applied, failed = apply_fixes(paper_dir, data, confirmed, items)
-        unresolved += failed
-
-    passed = trusted and not unresolved and not data["unlocated"]
-    head = {"mode": "vision", "model": eff_model, "external_pack": True, "items": len(items),
-            "item_kinds": dict(Counter(it["kind"] for it in items)), "pages": sorted({it["page"] for it in items}),
-            "census_flagged": data["census_flagged"], "unlocated": data["unlocated"]}
-    report = {**head, "passed": passed, "seconds": round(time.time() - t0, 1), "calls": 0,
-              "cached_hits": int(state.get("cached_hits") or 0),
-              "input_tokens": 0, "output_tokens": 0, "cost_usd": None,
-              "math_canary_recall": round(recall, 3) if recall is not None else None, "canaries": detail,
-              "symbol_sweep": {"symbols": state.get("swaps") or [], "reread": state.get("suspect_refs") or []},
-              "applied": applied, "unresolved": unresolved, "source_erratum_suspects": erratum, "call_errors": []}
-    stamp_payload = {"mode": "vision", "model": eff_model, "external_pack": True, "passed": passed,
-                     "math_canary_recall": recall, "applied": len(applied), "unresolved": len(unresolved),
-                     "unlocated": data["unlocated"]}
-    reused_used = sorted({m for m in cached_model_by_id.values() if m != eff_model})
-    if reused_used:
-        stamp_payload["cache_models"] = [eff_model, *reused_used]
-    _write_stamp(paper_dir, stamp_payload)
-    out = paper_dir / "_scratch/math-audit/report.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(out, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
-    report["report_file"] = str(out)
+    report = _finish_audit(
+        paper_dir, data, items, model=eff_model, trusted=trusted, recall=recall, stamp_recall=None, detail=detail,
+        confirmed=confirmed, unresolved=unresolved, erratum=erratum, swaps=state.get("swaps") or [],
+        suspect_refs=state.get("suspect_refs") or [], cached_hits=int(state.get("cached_hits") or 0),
+        cached_model_by_id=cached_model_by_id, started=t0, calls=[], call_errors=[], external_pack=True,
+    )
     # The report just written reveals the canaries, so the same pack must never be answered again.
     state_path.unlink(missing_ok=True)
     for p in (paper_dir / "_scratch/math-audit/pack").glob("batch_*.json"):
