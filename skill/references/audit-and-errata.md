@@ -47,11 +47,15 @@ $PY "$S/paper_ja.py" audit-math "$P" --model claude-opus-5-5 --emit-pack [--reus
 $PY "$S/paper_ja.py" audit-math "$P" --model claude-opus-5-5 --apply-pack "$P/_scratch/math-audit/pack"
 # -> 終了コード 10（needs_next_round: true）のときは再読・記号再確認・確認読み用の新しい batch_*.json が出力されるため、
 #    同様に reply_*.json を保存して終了コード 0（合格）または 1（失敗）になるまで --apply-pack を繰り返す
+#    途中のラウンドで止めると、以前の合格スタンプは無効のままになる。終了コード 1 のパックは再提出できないので、
+#    式を直して --emit-pack からやり直す（合格済みの式はキャッシュされ、読み直しは残りだけ）
 
 $PY "$S/paper_ja.py" audit "$P" --emit-primary --shards 2
 # -> $P/_scratch/audit-pack/primary/shard_*.txt をシャードごとに別セッションで読ませて reply_*.json を保存
 $PY "$S/paper_ja.py" audit "$P" --apply-primary "$P/_scratch/audit-pack/primary" \
   --llm claude --model claude-opus-5-5 --emit-verify
+# -> 不合格のパックは再提出できない。--emit-primary からやり直す。修正済みで異社検証が済んでいない段落は、
+#    次に --emit-primary / --emit-verify / --mode cross のどれを使っても検証対象へ自動で引き継がれる
 ```
 
 | 経路 | 訳文監査（`prose_trust`） | 数式照合（`math_trust`） | 最終 `reader_trust` |

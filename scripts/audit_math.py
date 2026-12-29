@@ -924,6 +924,12 @@ def _write_stamp(paper_dir: Path, payload: dict) -> None:
     atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
+def _write_pending_stamp(paper_dir: Path, model: str, round_name: str) -> None:
+    """A formula is in doubt until the next round is read, so an older passing stamp must stop counting now."""
+    _write_stamp(paper_dir, {"mode": "vision", "model": model, "external_pack": True, "passed": False,
+                             "pending_round": round_name})
+
+
 def verify_tex_tags(paper_dir: Path, dry_run: bool = False) -> dict:
     """Zero-token check for TeX-derived papers."""
     pdf = find_source_pdf(paper_dir)
@@ -1535,6 +1541,7 @@ def apply_math_pack(
                     state.update(pack_id=next_pid, round="retry_neighbors", batches=next_batches,
                                  replies=replies, retried_neighbors=True)
                     atomic_write_text(state_path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+                    _write_pending_stamp(paper_dir, eff_model, state["round"])
                     return {
                         "passed": False,
                         "needs_next_round": True,
@@ -1576,6 +1583,7 @@ def apply_math_pack(
                     swept_ids=[s["id"] for s in suspects],
                 )
                 atomic_write_text(state_path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+                _write_pending_stamp(paper_dir, eff_model, state["round"])
                 return {
                     "passed": False,
                     "needs_next_round": True,
@@ -1630,6 +1638,7 @@ def apply_math_pack(
                     next_id=n, proposed=proposed, again=again,
                 )
                 atomic_write_text(state_path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+                _write_pending_stamp(paper_dir, eff_model, state["round"])
                 return {
                     "passed": False,
                     "needs_next_round": True,
@@ -1683,14 +1692,10 @@ def apply_math_pack(
     out.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(out, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     report["report_file"] = str(out)
-    if passed or not trusted:
-        # Invalidate pack state on pass or failed canary so leaked canary ground truth in report cannot be replayed.
-        if state_path.is_file():
-            state_path.unlink()
-        pack_dir = paper_dir / "_scratch/math-audit/pack"
-        if pack_dir.is_dir():
-            for p in pack_dir.glob("batch_*.json"):
-                p.unlink()
+    # The report just written reveals the canaries, so the same pack must never be answered again.
+    state_path.unlink(missing_ok=True)
+    for p in (paper_dir / "_scratch/math-audit/pack").glob("batch_*.json"):
+        p.unlink()
     return report
 
 

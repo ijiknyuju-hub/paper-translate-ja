@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import pymupdf as fitz
 
@@ -147,6 +148,9 @@ class ExternalPrimaryPackTests(unittest.TestCase):
             )
             self.assertTrue(vrep["passed"])
             self.assertEqual(vrep["stamp"]["trust_level"], "high")
+            stamp = json.loads((pdir / "meta/audit.json").read_text(encoding="utf-8"))
+            self.assertTrue(stamp["external_primary"] and stamp["external_verifier"])
+            self.assertEqual(audit_paper._prior_unverified_ids(pdir), [])
             doc = paper_ir.load_paper_document(pdir)
             self.assertEqual(doc.reader_trust, "high")
 
@@ -247,6 +251,111 @@ class ExternalPrimaryPackTests(unittest.TestCase):
             self.assertIsNone(vpack)
             self.assertIn("01-intro:2", audit_paper._prior_unverified_ids(pdir))
 
+    def _primary_rows(self, state: dict, *, patch: bool = True, unresolved: bool = False) -> dict[int, list[dict]]:
+        canary_ids = {m["id"] for m in state["manifest"]}
+        out: dict[int, list[dict]] = {}
+        for sh in state["shards"]:
+            rows = out.setdefault(sh["index"], [])
+            for alias, real_id in sh["alias_to_real"].items():
+                row = {"id": alias, "status": "ok", "severity": "none", "issue": "", "patches": []}
+                if real_id in canary_ids:
+                    row.update(status="mismatch", severity="critical", issue="canary")
+                elif real_id == "01-intro:2" and (patch or unresolved):
+                    row.update(status="mismatch", severity="major", issue="t")
+                    if patch:
+                        row["patches"] = [{"old": "運行費用の増加に伴って", "new": "運行費用の上昇に伴って"}]
+                rows.append(row)
+        return out
+
+    def _apply_primary(self, pdir: Path, rdir: Path, **kw) -> dict:
+        info = audit_paper.emit_primary_pack(pdir, shards=2, seed=42)
+        state = json.loads(Path(info["primary_state"]).read_text(encoding="utf-8"))
+        rdir.mkdir(exist_ok=True)
+        for idx, rows in self._primary_rows(state, **kw).items():
+            (rdir / f"reply_{idx:02d}.json").write_text(
+                json.dumps({"pack_id": state["pack_id"], "shard": idx, "results": rows}, ensure_ascii=False),
+                encoding="utf-8")
+        rep, _ = audit_paper.apply_primary_replies(
+            pdir, rdir, primary_llm="claude", primary_model="claude-opus-5-5")
+        return rep
+
+    def test_direct_cross_audit_verifies_paragraphs_carried_from_external_primary(self) -> None:
+        target = "01-intro:2"
+        for verifier_llm, verifier_model, resolved, cleared in (
+            ("gemini", "gemini-4-neon-high", None, True),
+            ("gemini", "gemini-4-neon-high", "gemini-3.8-flash", False),  # silently served by a lightweight model
+            ("gemini", None, None, False),  # concrete model never identified
+            ("claude", "claude-sonnet-5-6", None, False),
+        ):
+            with self.subTest(verifier=verifier_model, resolved=resolved), tempfile.TemporaryDirectory() as tmp:
+                pdir = _make_prose_paper(Path(tmp))
+                self.assertTrue(self._apply_primary(pdir, Path(tmp) / "r")["passed"])
+                self.assertIn(target, audit_paper._prior_unverified_ids(pdir))
+                primary = {"results": {}, "missing": [], "shards": []}
+                seen: list[list[str]] = []
+
+                def fake_groups(groups, llm, glossary=None, max_workers=4):
+                    res = {it["id"]: {"id": it["id"], "status": "ok", "severity": "none", "issue": "", "patches": []}
+                           for g in groups for it in g}
+                    return {**primary, "results": res}
+
+                def fake_cross(items, results, changed_ids, llm, glossary=None, seed=42, priority_ids=None):
+                    seen.append(list(changed_ids))
+                    return {"ran": True, "checked_ids": list(changed_ids), "residual_blocking": [], "missing": [],
+                            "calls": [{"resolved_model": resolved}] if resolved else [], "canary": {"canary_recall": 1.0, "planted": 1, "detail": []},
+                            "canary_recall": 1.0}
+
+                perfect = {"canary_recall": 1.0, "planted": 1, "detail": []}
+                with mock.patch.object(audit_paper, "_run_shard_groups", fake_groups), \
+                        mock.patch.object(audit_paper, "run_cross_verification", fake_cross), \
+                        mock.patch.object(audit_paper, "score_canaries", lambda *a: perfect):
+                    rep = audit_paper.audit_paper(
+                        pdir, lambda s, u: "", lambda s, u: "",
+                        identities={"llm": "claude", "model": "claude-opus-5-5",
+                                    "verifier_llm": verifier_llm, "verifier_model": verifier_model,
+                                    "require_resolved_models": True})
+                self.assertTrue(rep["passed"])
+                self.assertIn(target, seen[0])
+                self.assertEqual(target not in audit_paper._prior_unverified_ids(pdir), cleared)
+
+    def test_failed_verify_pack_emission_still_invalidates_primary_pack(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = _make_prose_paper(Path(tmp))
+            with mock.patch.object(audit_paper, "emit_verification_pack", side_effect=RuntimeError("no items")):
+                info = audit_paper.emit_primary_pack(pdir, shards=2, seed=42)
+                state = json.loads(Path(info["primary_state"]).read_text(encoding="utf-8"))
+                rdir = Path(tmp) / "r"
+                rdir.mkdir()
+                for idx, rows in self._primary_rows(state).items():
+                    (rdir / f"reply_{idx:02d}.json").write_text(
+                        json.dumps({"pack_id": state["pack_id"], "shard": idx, "results": rows}, ensure_ascii=False),
+                        encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    audit_paper.apply_primary_replies(
+                        pdir, rdir, primary_llm="claude", primary_model="claude-opus-5-5", emit_verify=True)
+            self.assertFalse(Path(info["primary_state"]).exists())
+            # Omitting carry_ids must pick up the edited paragraph from the report.
+            again = audit_paper.emit_primary_pack(pdir, shards=2, seed=42)
+            self.assertIn("01-intro:2", json.loads(Path(again["primary_state"]).read_text(encoding="utf-8"))["carry_ids"])
+
+    def test_direct_audit_without_verifier_keeps_carried_paragraphs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = _make_prose_paper(Path(tmp))
+            self._apply_primary(pdir, Path(tmp) / "r")
+            audit_paper.audit_paper(pdir, lambda s, u: '{"results":[]}', None)
+            self.assertIn("01-intro:2", audit_paper._prior_unverified_ids(pdir))
+
+    def test_unresolved_primary_pack_cannot_be_resubmitted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = _make_prose_paper(Path(tmp))
+            rep = self._apply_primary(pdir, Path(tmp) / "r", patch=False, unresolved=True)
+            self.assertFalse(rep["passed"])
+            self.assertEqual(rep["metrics"]["canary_recall"], 1.0)
+            with self.assertRaises(FileNotFoundError):
+                audit_paper.apply_primary_replies(
+                    pdir, Path(tmp) / "r", primary_llm="claude", primary_model="claude-opus-5-5")
+
+
 
 class ExternalMathPackTests(unittest.TestCase):
     def test_emit_apply_math_pack_with_cache_reuse_and_confirm_erratum(self) -> None:
@@ -271,6 +380,8 @@ class ExternalMathPackTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 audit_math.emit_math_pack(pdir, model="claude-opus-5-5", reuse_cache_models=["claude-haiku-5-5"])
 
+            audit_math._write_stamp(pdir, {"mode": "vision", "model": "claude-opus-5-6", "passed": True})
+            self.assertTrue(paper_ir.math_stamp_valid(pdir))
             pack = audit_math.emit_math_pack(pdir, model="claude-opus-5-5", reuse_cache_models=["claude-opus-5-6"])
             self.assertTrue(pack["pack_emitted"])
             self.assertEqual(pack["cached_hits"], 2)
@@ -302,6 +413,7 @@ class ExternalMathPackTests(unittest.TestCase):
             r1 = audit_math.apply_math_pack(pdir, rdir, model="claude-opus-5-5", compiler=lambda f, m="": set())
             self.assertTrue(r1.get("needs_next_round"))
             self.assertEqual(r1.get("round"), "confirm")
+            self.assertFalse(paper_ir.math_stamp_valid(pdir))  # older pass must not survive an open round
 
             # Round 2 (confirm): return source_erratum_suspect -> should confirm printed-form replacement and record erratum
             state2 = json.loads(Path(pack["pack_state"]).read_text(encoding="utf-8"))
@@ -462,6 +574,11 @@ class ExternalMathPackTests(unittest.TestCase):
             )
             res_sw = audit_math.apply_math_pack(pdir, rdir, model="claude-opus-5-5", compiler=lambda f, m="": set())
             self.assertFalse(res_sw["passed"])
+            self.assertEqual(res_sw["math_canary_recall"], 1.0)
+            # Unresolved result with passing canaries: the same pack must not be accepted again.
+            self.assertFalse(list(rdir.glob("batch_*.json")))
+            with self.assertRaises(FileNotFoundError):
+                audit_math.apply_math_pack(pdir, rdir, model="claude-opus-5-5", compiler=lambda f, m="": set())
             self.assertEqual(len(res_sw["unresolved"]), 1)
             self.assertEqual(res_sw["unresolved"][0]["ref"], "im001")
 

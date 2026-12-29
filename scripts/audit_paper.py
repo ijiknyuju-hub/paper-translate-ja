@@ -904,9 +904,7 @@ def _reviewer_token_is_lightweight(reviewer_entry: str) -> bool:
     return is_lightweight_model(part.split(":", 1)[1].strip())
 
 
-def write_stamp(
-    paper_dir: Path,
-    cross_ok: bool,
+def _cross_vendor_qualified(
     reviewers: list[str],
     *,
     llm: str | None = None,
@@ -915,9 +913,8 @@ def write_stamp(
     verifier_model: str | None = None,
     require_resolved_models: bool = False,
     observed_lightweight: bool = False,
-    external_verifier: bool = False,
-) -> dict:
-    """`high` only when a non-lightweight verifier from another vendor passed; anything else is stamped `ai_checked`."""
+) -> tuple[bool, bool, bool]:
+    """(qualified, lightweight_used, models_known): whether these reviewers may grant `high` trust."""
     primary_vendor = vendor_of(llm or "", model)
     verifier_vendor = ("none" if verifier_llm in ("none", "", None)
                        else (primary_vendor if verifier_llm == "same" else vendor_of(verifier_llm, verifier_model)))
@@ -930,14 +927,36 @@ def write_stamp(
     models_known = (not require_resolved_models) or (
         bool(model and model != "default") and bool(verifier_model and verifier_model != "default")
     )
-    high = (
+    qualified = (
         bool(llm)
-        and cross_ok
         and verifier_vendor != "none"
         and verifier_vendor != primary_vendor
         and not lightweight_used
         and models_known
     )
+    return qualified, lightweight_used, models_known
+
+
+def write_stamp(
+    paper_dir: Path,
+    cross_ok: bool,
+    reviewers: list[str],
+    *,
+    llm: str | None = None,
+    model: str | None = None,
+    verifier_llm: str | None = None,
+    verifier_model: str | None = None,
+    require_resolved_models: bool = False,
+    observed_lightweight: bool = False,
+    external_verifier: bool = False,
+    external_primary: bool = False,
+) -> dict:
+    """`high` only when a non-lightweight verifier from another vendor passed; anything else is stamped `ai_checked`."""
+    qualified, lightweight_used, models_known = _cross_vendor_qualified(
+        reviewers, llm=llm, model=model, verifier_llm=verifier_llm, verifier_model=verifier_model,
+        require_resolved_models=require_resolved_models, observed_lightweight=observed_lightweight,
+    )
+    high = cross_ok and qualified
     trust_level = "high" if high else "ai_checked"
     doc = load_paper_document(paper_dir)
     hashes = auditable_hashes(doc.input_hashes)
@@ -956,6 +975,8 @@ def write_stamp(
         payload["primary_model"] = model
     if verifier_model and verifier_model != "default":
         payload["verifier_model"] = verifier_model
+    if external_primary:
+        payload["external_primary"] = True
     if external_verifier:
         payload["external_verifier"] = True
     payload[key] = hashes
@@ -981,14 +1002,11 @@ def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: i
                 max_repair_rounds: int = 1, identities: dict | None = None) -> dict:
     started = time.monotonic()
     paper_dir = Path(paper_dir).resolve()
-    if not dry_run:
-        pack_dir = paper_dir / "_scratch/audit-pack"
-        for stale_name in ("verify_state.json", "verify_payload.txt"):
-            stale_p = pack_dir / stale_name
-            if stale_p.is_file():
-                stale_p.unlink()
     collected = collect_audit_items(paper_dir)
     items = collected["items"]
+    item_ids = {it["id"] for it in items}
+    # Paragraphs edited by an earlier audit that no other vendor has checked yet.
+    carry_ids = [cid for cid in _prior_unverified_ids(paper_dir) if cid in item_ids]
     terms, _ = load_glossary_data(paper_dir / "rebuild/glossary.json")
     corpus = "\n".join(it["en"] for it in items)
     glossary = [(t["en"], t["ja"]) for t in terms if t["ja"] and term_matches(t["en"], corpus)]
@@ -1044,7 +1062,7 @@ def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: i
                     "canary": {"canary_recall": None, "planted": 0, "detail": []}, "canary_recall": None}
     if verifier is not None:
         verification = run_cross_verification(
-            items, results, patched["changed_ids"], verifier, glossary, seed,
+            items, results, list(dict.fromkeys([*carry_ids, *patched["changed_ids"]])), verifier, glossary, seed,
             priority_ids=_manual_edited_ids(paper_dir, items),
         )
 
@@ -1073,7 +1091,34 @@ def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: i
               and canary["canary_recall"] == 1.0 and not verifier_canary_failed
               and not verification["residual_blocking"]
               and not (verification["ran"] and verification["missing"]))
+    stamp_id = dict(identities or {})
+    obs_primary = next((c["resolved_model"] for c in primary_calls if c.get("resolved_model")), None)
+    obs_verifier = next((c["resolved_model"] for c in verifier_calls if c.get("resolved_model")), None)
+    any_call_lightweight = any(is_lightweight_model(c.get("resolved_model")) for c in calls)
+    if is_lightweight_model(stamp_id.get("model")) or is_lightweight_model(stamp_id.get("verifier_model")):
+        any_call_lightweight = True
+    # Concrete runtime resolved_model always wins over a CLI alias (e.g. 'opus' -> 'claude-opus-5-6').
+    if obs_primary:
+        stamp_id["model"] = obs_primary
+    if obs_verifier:
+        stamp_id["verifier_model"] = obs_verifier
+    stamp_id["observed_lightweight"] = any_call_lightweight
+    eff_reviewers = list(reviewers or ["llm"])
+    if stamp_id.get("llm") and stamp_id.get("model") and eff_reviewers:
+        if eff_reviewers[0].startswith(f"{stamp_id['llm']}:"):
+            eff_reviewers[0] = f"{stamp_id['llm']}:{stamp_id['model']}"
+    if stamp_id.get("verifier_llm") and stamp_id.get("verifier_model") and len(eff_reviewers) >= 2:
+        if eff_reviewers[1].startswith(f"{stamp_id['verifier_llm']}:"):
+            eff_reviewers[1] = f"{stamp_id['verifier_llm']}:{stamp_id['verifier_model']}"
+    qualified = _cross_vendor_qualified(eff_reviewers, **stamp_id)[0]
+    # Same bar as `high`: a lightweight or unidentified verifier must not clear edited paragraphs.
+    if passed and cross_ok and qualified and not dry_run:
+        unverified_ids: list[str] = []
+    else:
+        unverified_ids = list(dict.fromkeys(
+            [*carry_ids, *patched["changed_ids"], *(i for r in repairs for i in r["changed_ids"])]))
     report = {
+        "carry_ids": unverified_ids,
         "paper_dir": str(paper_dir), "date": str(date.today()), "dry_run": dry_run, "passed": passed, "patches_withheld": write_blocked and not dry_run,
         "metrics": {
             "total_seconds": round(time.monotonic() - started, 2),
@@ -1102,33 +1147,24 @@ def audit_paper(paper_dir: Path, llm, verifier=None, *, shards: int = 4, seed: i
         except Exception as exc:
             mechanical = {"ok": False, "errors": [f"{type(exc).__name__}: {exc}"[:800]]}
         if mechanical["ok"]:
-            stamp_id = dict(identities or {})
-            obs_primary = next((c["resolved_model"] for c in primary_calls if c.get("resolved_model")), None)
-            obs_verifier = next((c["resolved_model"] for c in verifier_calls if c.get("resolved_model")), None)
-            any_call_lightweight = any(is_lightweight_model(c.get("resolved_model")) for c in calls)
-            if is_lightweight_model(stamp_id.get("model")) or is_lightweight_model(stamp_id.get("verifier_model")):
-                any_call_lightweight = True
-            # Concrete runtime resolved_model always wins over a CLI alias (e.g. 'opus' -> 'claude-opus-5-6').
-            if obs_primary:
-                stamp_id["model"] = obs_primary
-            if obs_verifier:
-                stamp_id["verifier_model"] = obs_verifier
-            stamp_id["observed_lightweight"] = any_call_lightweight
-            eff_reviewers = list(reviewers or ["llm"])
-            if stamp_id.get("llm") and stamp_id.get("model") and eff_reviewers:
-                if eff_reviewers[0].startswith(f"{stamp_id['llm']}:"):
-                    eff_reviewers[0] = f"{stamp_id['llm']}:{stamp_id['model']}"
-            if stamp_id.get("verifier_llm") and stamp_id.get("verifier_model") and len(eff_reviewers) >= 2:
-                if eff_reviewers[1].startswith(f"{stamp_id['verifier_llm']}:"):
-                    eff_reviewers[1] = f"{stamp_id['verifier_llm']}:{stamp_id['verifier_model']}"
             report["stamp"] = write_stamp(paper_dir, cross_ok, eff_reviewers, **stamp_id)
         else:
             report["stamp"] = {"skipped": "mechanical verify failed", "errors": mechanical["errors"]}
     out = paper_dir / "_scratch/audit-pack/audit_report_v2.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(out, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    if not dry_run:
+        # Older external packs are superseded; removed only now so their IDs survive a crash before the report exists.
+        _discard_external_packs(paper_dir)
     report["report_file"] = str(out)
     return report
+
+
+def _discard_external_packs(paper_dir: Path) -> None:
+    pack_dir = Path(paper_dir) / "_scratch/audit-pack"
+    stale = [pack_dir / n for n in ("verify_state.json", "verify_payload.txt", "primary_state.json")]
+    for p in [*stale, *(pack_dir / "primary").glob("shard_*.txt")]:
+        p.unlink(missing_ok=True)
 
 
 def resolve_audit_plan(
@@ -1270,9 +1306,8 @@ def _prior_unverified_ids(paper_dir: Path) -> list[str]:
             rep = json.loads(rep_p.read_text(encoding="utf-8-sig"))
             if isinstance(rep, dict):
                 ver = rep.get("verification") or {}
-                unverified_primary = bool(rep.get("external_primary") and not ver.get("ran"))
-                if (not rep.get("passed")) or unverified_primary:
-                    carry.extend(str(i) for i in (rep.get("carry_ids") or []) if i)
+                # Writers empty `carry_ids` once a verifier from another vendor has passed those paragraphs.
+                carry.extend(str(i) for i in (rep.get("carry_ids") or []) if i)
                 if not rep.get("passed"):
                     for rb in ver.get("residual_blocking") or []:
                         if isinstance(rb, dict) and rb.get("id"):
@@ -1365,6 +1400,8 @@ def emit_primary_pack(
         if any(m.get("source_id") in src_ids for m in manifest):
             raise RuntimeError("cannot separate primary canaries from source items on a 1-item document")
 
+    if carry_ids is None:
+        carry_ids = _prior_unverified_ids(paper_dir)
     pack_id = secrets.token_hex(6)
     pack_dir = paper_dir / "_scratch/audit-pack"
     primary_dir = pack_dir / "primary"
@@ -1406,7 +1443,7 @@ def emit_primary_pack(
         "pack_id": pack_id,
         "date": str(date.today()),
         "seed": seed,
-        "carry_ids": list(dict.fromkeys(carry_ids or [])),
+        "carry_ids": list(dict.fromkeys(carry_ids)),
         "total_items": len(items),
         "skipped_non_prose": collected["skipped_non_prose"],
         "manifest": manifest,
@@ -1569,6 +1606,14 @@ def apply_primary_replies(
         atomic_write_text(report_path, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     report["report_file"] = str(report_path)
 
+    if not dry_run:
+        # The report just written reveals the canaries, so the same pack must never be answered again.
+        if state_path.is_file():
+            state_path.unlink()
+        for sh in shards_meta:
+            sp = Path(sh["payload"])
+            if sp.is_file():
+                sp.unlink()
     pack_info = None
     if passed and not dry_run:
         if emit_verify:
@@ -1581,14 +1626,6 @@ def apply_primary_replies(
                 primary_lightweight=False,
                 carry_ids=state.get("carry_ids") or [],
             )
-    if (passed or canary["canary_recall"] != 1.0) and not dry_run:
-        # Invalidate pack state on pass or failed canary so leaked canary ground truth in report cannot be replayed.
-        if state_path.is_file():
-            state_path.unlink()
-        for sh in shards_meta:
-            sp = Path(sh["payload"])
-            if sp.is_file():
-                sp.unlink()
     return report, pack_info
 
 
@@ -1682,6 +1719,7 @@ def emit_verification_pack(
         "primary_llm": primary_llm,
         "primary_model": primary_model,
         "primary_lightweight": primary_lightweight,
+        "external_primary": bool(report.get("external_primary")),
         "selected_ids": [it["id"] for it in selected],
         "changed_ids": changed_ids,
         "deferred_manual_ids": deferred_manual_ids,
@@ -1850,9 +1888,14 @@ def apply_verification_reply(
             "unresolved": [],
             "missing_ids": [],
         }
+    if passed and resolved_mode == "cross":
+        still_unverified: list[str] = []
+    else:
+        still_unverified = list(dict.fromkeys([*(report.get("carry_ids") or []), *(state.get("changed_ids") or [])]))
     report.update(
         date=str(date.today()),
         dry_run=dry_run,
+        carry_ids=still_unverified,
         passed=passed,
         mechanical_errors=collected["mechanical_errors"],
         verification=verification,
@@ -1886,6 +1929,7 @@ def apply_verification_reply(
                 require_resolved_models=(resolved_mode == "cross"),
                 observed_lightweight=primary_lightweight,
                 external_verifier=True,
+                external_primary=bool(state.get("external_primary")),
             )
         else:
             stamp_res = {"skipped": "mechanical verify failed", "errors": mechanical["errors"]}
@@ -1958,8 +2002,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.emit_primary:
         try:
-            carry = _prior_unverified_ids(a.paper_dir)
-            info = emit_primary_pack(a.paper_dir, shards=a.shards, seed=a.seed, carry_ids=carry)
+            info = emit_primary_pack(a.paper_dir, shards=a.shards, seed=a.seed)
         except (ValueError, RuntimeError) as exc:
             print(f"[audit] emit-primary error: {exc}", file=sys.stderr)
             return 1
@@ -2114,7 +2157,6 @@ def main(argv: list[str] | None = None) -> int:
         "verifier_model": eff_vmodel,
         "require_resolved_models": plan["mode"] == "cross",
     }
-    carry_ids = _prior_unverified_ids(a.paper_dir) if a.emit_verify else []
     report = audit_paper(a.paper_dir, adapter(llm, model), verifier, shards=a.shards, seed=a.seed,
                          apply_minor=a.apply_minor, dry_run=a.dry_run, stamp=a.stamp, reviewers=reviewers,
                          max_repair_rounds=a.max_repair_rounds, identities=identities)
@@ -2140,7 +2182,7 @@ def main(argv: list[str] | None = None) -> int:
                 primary_llm=llm,
                 primary_model=obs_primary,
                 primary_lightweight=any_light,
-                carry_ids=carry_ids,
+                carry_ids=report["carry_ids"],
             )
         except RuntimeError as exc:
             print(f"[audit] emit-verify error: {exc}", file=sys.stderr)
