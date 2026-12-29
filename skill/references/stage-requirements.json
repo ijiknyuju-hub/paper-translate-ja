@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "skill": "paper-ja",
+  "stages": {
+    "auto_fill": {
+      "axis": "vision",
+      "depth": "standard",
+      "calls_per_unit": 3,
+      "require_vision": true,
+      "non_lightweight": false,
+      "delegatable_via_pack": false,
+      "direct_cli_llms": ["claude"]
+    },
+    "audit_math": {
+      "axis": "math",
+      "depth": "audit",
+      "calls_per_unit": 4,
+      "require_vision": true,
+      "non_lightweight": true,
+      "delegatable_via_pack": true,
+      "direct_cli_llms": ["claude"]
+    },
+    "auto_glossary": {
+      "axis": "research",
+      "depth": "standard",
+      "calls_per_unit": 1,
+      "require_vision": false,
+      "non_lightweight": false,
+      "delegatable_via_pack": false,
+      "direct_cli_llms": ["claude", "gemini", "codex"]
+    },
+    "audit_primary": {
+      "axis": "research",
+      "depth": "audit",
+      "calls_per_unit": 4,
+      "require_vision": false,
+      "non_lightweight": true,
+      "delegatable_via_pack": true,
+      "direct_cli_llms": ["claude", "gemini", "codex"]
+    },
+    "audit_verifier": {
+      "axis": "research",
+      "depth": "audit",
+      "calls_per_unit": 1,
+      "require_vision": false,
+      "non_lightweight": true,
+      "delegatable_via_pack": true,
+      "not_company_of": "audit_primary",
+      "direct_cli_llms": ["claude", "gemini", "codex"]
+    }
+  }
+}

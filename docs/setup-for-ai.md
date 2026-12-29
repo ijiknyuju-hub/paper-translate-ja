@@ -39,6 +39,7 @@ JSON から次を確認する。
 - `compile_check.ok`（日本語＋数式＋`\digamma` の初回フォントキャッシュ構築と組版成功）
 - `translation.api_key_set`、`translation.local_ok`
 - `audit.default_mode`（2社ログイン済みなら `cross`、1社のみなら `single`、`unauthenticated` があればログインコマンドを案内）
+- `models.stages` と `models.warnings`（工程ごとのモデル・推論強度・予備の候補数と、使える候補がない工程の警告）
 
 ### Step 3. 利用者への短い確認（1回にまとめる）
 
@@ -51,7 +52,8 @@ JSON から次を確認する。
    - Obsidian Vault を使う場合は `PAPER_JA_VAULT_DIR` に Vault 内の `papers` フォルダ絶対パスを設定（未設定時は `Documents/Obsidian Vault/papers` を自動探索）
    - Obsidian を使わない場合は、翻訳時に `--out <出力先>` を指定すればよい
 3. 工程別モデルの固定（`~/.config/paper-ja/settings.json`、Windows は `%APPDATA%\paper-ja\settings.json` も可）
-   - 利用者が契約・ログイン済みの CLI（`claude`、`agy`/`gemini`、`codex` 等）を確認し、軽量ティア（`luna`、`haiku`、`flash`、`lite`、`mini`、`nano`、`helium`、`small`）を除いた実モデル ID を `models`（`auto_fill`、`audit_math`、`auto_glossary`、`audit_primary`、`audit_verifier`）に設定する（1社契約のみなら `default_audit_mode: "single"` と `claude-sonnet-5-6` を設定）。API キー等の秘密情報は `settings.json` に書かない。
+   - 利用者が契約・ログイン済みの CLI（`claude`、`agy`/`gemini`、`codex` 等）を確認し、軽量ティア（`luna`、`haiku`、`flash`、`lite`、`mini`、`nano`、`helium`、`small`）を除いた実モデル ID を `models`（`auto_fill`、`audit_math`、`auto_glossary`、`audit_primary`、`audit_verifier`）に設定する（1社契約のみなら `default_audit_mode: "single"` と `claude-sonnet-5-6` を設定）。枠切れや未ログインに備えて優先順の候補リストを、必要なら推論強度 `effort` も書ける（書式は [skill/references/audit-and-errata.md](../skill/references/audit-and-errata.md)）。API キー等の秘密情報は `settings.json` に書かない。
+   - `ANTHROPIC_API_KEY`・`OPENAI_API_KEY` は従量課金になるため、既定では自動選択に使わない。`doctor --json` の `audit.payg_skipped` に名前が出たら利用者に伝え、使うと答えた場合だけ `"allow_payg_api": true` を設定する。
 
 ### Step 4. API キーの安全な登録（API 利用時）
 

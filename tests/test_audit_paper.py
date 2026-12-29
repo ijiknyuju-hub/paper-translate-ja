@@ -442,7 +442,8 @@ class AuditTest(unittest.TestCase):
         cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
         with mock.patch.dict("os.environ", {"PAPER_JA_CONFIG": str(cfg_path)}):
             loaded = platform_config.load_user_settings(strict=True)
-            self.assertEqual(loaded["models"]["auto_fill"], {"llm": "claude", "model": "claude-sonnet-5-6"})
+            only = {"llm": "claude", "model": "claude-sonnet-5-6", "effort": None}
+            self.assertEqual(loaded["models"]["auto_fill"], {**only, "candidates": [only]})
             # Configured verifier stays pinned even when agy is currently unauthenticated (no silent degradation).
             with mock.patch("audit_paper.detect_available_llms",
                             return_value={"vendors": ["anthropic"], "backends": ["claude"],

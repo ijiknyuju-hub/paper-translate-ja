@@ -11,8 +11,8 @@ import re
 import shutil
 
 from common import atomic_write_json, configure_utf8_stdio
-from llm_client import LLM_BACKENDS, call_llm, parse_json_text
-from platform_config import detect_available_llms, load_user_settings, pick_default_llm
+from llm_client import LLM_BACKENDS, call_llm, is_quota_or_auth_error, parse_json_text, report_fallback
+from platform_config import EFFORT_LEVELS, detect_available_llms, load_user_settings, pick_default_llm, stage_attempts
 from paper_ir import is_reference_stem, list_table_tsvs
 
 PLACEHOLDER_SPLIT_RE = re.compile(r"(⟦(?:EQ|IM|TABLE|FIG):[A-Za-z0-9._-]+⟧)")
@@ -668,11 +668,11 @@ def build_prompt(excerpt: str) -> str:
     return f"{PROMPT_HEADER}\n<paper>\n{excerpt}\n</paper>\n"
 
 
-def call_llm_json(prompt: str, backend: str = "claude", model: str | None = None) -> dict:
+def call_llm_json(prompt: str, backend: str = "claude", model: str | None = None, *, effort: str | None = None) -> dict:
     """Thin adapter: every backend returns the parsed JSON object."""
     if backend == "anthropic":
         model = model or "claude-sonnet-5-6"
-    reply = call_llm(backend, "", prompt, model)
+    reply = call_llm(backend, "", prompt, model, **({"effort": effort} if effort else {}))
     return parse_json_text(reply["text"])
 
 
@@ -763,23 +763,30 @@ def merge_glossary(existing, terms: list[dict], typos: list[dict]) -> dict:
     return data
 
 
+def resolve_glossary_candidates(
+    backend: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    *,
+    settings: dict | None = None,
+) -> list[dict]:
+    """`{llm, model, effort}` to try in order, with CLI > settings.models.auto_glossary > auto."""
+    attempts = stage_attempts("auto_glossary", backend, model, effort, settings=settings)
+    if any(c["llm"] is None for c in attempts):
+        default = pick_default_llm(detect_available_llms())
+        attempts = [{**c, "llm": c["llm"] or default} for c in attempts]
+    return attempts
+
+
 def resolve_glossary_llm(
     backend: str | None = None,
     model: str | None = None,
     *,
     settings: dict | None = None,
 ) -> tuple[str, str | None]:
-    """Resolve `(backend, model)` with CLI > settings.models.auto_glossary > auto, pairing llm with model."""
-    cfg = ((settings or {}).get("models") or {}).get("auto_glossary") or {}
-    cfg_llm = cfg.get("llm")
-    cfg_model = cfg.get("model")
-    if backend not in (None, "", "auto"):
-        eff_llm = backend
-        eff_model = model or (cfg_model if cfg_llm in (None, eff_llm) else None)
-    else:
-        eff_llm = cfg_llm or pick_default_llm(detect_available_llms())
-        eff_model = model or (cfg_model if cfg_llm in (None, eff_llm) else None)
-    return eff_llm, eff_model
+    """`(backend, model)` of the first candidate."""
+    first = resolve_glossary_candidates(backend, model, settings=settings)[0]
+    return first["llm"], first["model"]
 
 
 def generate_glossary(
@@ -788,10 +795,11 @@ def generate_glossary(
     model: str | None = None,
     dry_run: bool = False,
     *,
+    effort: str | None = None,
     settings: dict | None = None,
 ) -> dict:
     eff_settings = load_user_settings(strict=True) if settings is None else settings
-    backend, model = resolve_glossary_llm(backend, model, settings=eff_settings)
+    attempts = resolve_glossary_candidates(backend, model, effort, settings=eff_settings)
     root = Path(paper_dir).resolve()
     excerpt = collect_excerpt(root)
     if not excerpt:
@@ -800,7 +808,16 @@ def generate_glossary(
     load_glossary_data(g_path)  # fail on a broken manual file before paying for an LLM call
     existing = json.loads(g_path.read_text(encoding="utf-8-sig")) if g_path.is_file() else {}
     full_source = collect_full_source(root)
-    candidates = call_llm_json(build_prompt(excerpt), backend, model)
+    prompt = build_prompt(excerpt)
+    for cand, following in zip(attempts, [*attempts[1:], None]):
+        backend, model = cand["llm"], cand["model"]
+        try:
+            candidates = call_llm_json(prompt, backend, model, **({"effort": cand["effort"]} if cand["effort"] else {}))
+            break
+        except RuntimeError as exc:
+            if following is None or not is_quota_or_auth_error(exc):
+                raise
+            report_fallback("auto-glossary", cand, exc, following)
     terms, typos, rejected = filter_candidates(candidates, full_source)
     merged = merge_glossary(existing, terms, typos)
     if not dry_run:
@@ -817,6 +834,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("paper_dir", type=Path)
     ap.add_argument("--llm", choices=LLM_BACKENDS + ("auto",), default=None)
     ap.add_argument("--model", default=None)
+    ap.add_argument("--effort", choices=EFFORT_LEVELS, default=None, help="reasoning effort (default: settings, else the CLI's own)")
     ap.add_argument("--dry-run", action="store_true")
     configure_utf8_stdio()
     ns = ap.parse_args(argv)
@@ -825,7 +843,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         ap.error(str(exc))
     print(json.dumps(
-        generate_glossary(ns.paper_dir, ns.llm, ns.model, ns.dry_run, settings=settings),
+        generate_glossary(ns.paper_dir, ns.llm, ns.model, ns.dry_run, effort=ns.effort, settings=settings),
         ensure_ascii=False,
         indent=2,
     ))

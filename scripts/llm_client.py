@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -14,7 +15,7 @@ import urllib.error
 import urllib.request
 
 from common import run_utf8
-from platform_config import is_lightweight_model
+from platform_config import cli_subprocess_env, describe_candidate, is_lightweight_model
 
 LLM_BACKENDS = ("claude", "gemini", "openai", "anthropic", "codex")
 VENDORS = {"claude": "anthropic", "anthropic": "anthropic", "gemini": "google", "codex": "openai", "openai": "openai"}
@@ -46,9 +47,56 @@ def parse_json_text(text: str) -> dict:
     return json.loads(text[start : end + 1])
 
 
+# Only wording of provider/CLI failures: this decides whether another model may take over.
+_UNAVAILABLE_RE = re.compile(
+    r"rate[ _-]?limit|usage[ _-]?limit|plan limit|hit your (?:[\w-]+ ){0,2}limit"
+    r"|(?:hour|hourly|session|daily|weekly|monthly|opus|sonnet) limit reached"
+    r"|\bquota|insufficient_quota|resource[ _]exhausted|too many requests|credit balance|insufficient (?:credit|balance)"
+    r"|overloaded|\bHTTP 40[12]\b"
+    # a bare 429 may also be a token count or a cost in the JSON that an error message quotes
+    r"|(?:status|code)\"?\s*[:=]?\s*(?:429|529)\b|(?<![\w.$])(?<!\":)(?<!\": )(?:429|529)(?![\w.])"
+    r"|not logged in|please (?:sign|log) ?in|please run /login|login required|authentication[ _](?:failed|error)"
+    r"|invalid (?:x-)?api[ -]key|unauthorized|oauth token (?:has )?expired|needs ANTHROPIC_API_KEY",
+    re.I,
+)
+
+
+def _reported_errors(output: str) -> str:
+    """Error events of a CLI's JSON output. Other events may quote the paper, which can itself mention quotas."""
+    found = []
+    for line in output.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get("is_error"):
+            found.append(str(event.get("result") or event.get("error")))
+        elif event.get("type") in ("error", "turn.failed"):
+            found.append(str(event.get("message") or event.get("error")))
+    return "\n".join(found)
+
+
+def is_quota_or_auth_error(exc: BaseException) -> bool:
+    """True when the backend refused the call (rate/plan limit, no credit, overload, not logged in).
+    Bad replies (ValueError), timeouts and program errors are False: they must not switch models."""
+    if not isinstance(exc, RuntimeError):
+        return False
+    return bool(_UNAVAILABLE_RE.search(f"{exc}\n{_reported_errors(getattr(exc, 'output', '') or '')}"))
+
+
+def report_fallback(tag: str, cand: dict, exc: BaseException, following: dict) -> None:
+    reason = " ".join(str(exc).split())[-200:]
+    print(f"[{tag}] candidate {describe_candidate(cand)} unavailable ({reason}); "
+          f"trying next candidate {describe_candidate(following)}", file=sys.stderr)
+
+
 def _run(cmd: list[str], stdin: str | None, timeout: int) -> str:
+    sub_env = cli_subprocess_env()
     with tempfile.TemporaryDirectory(prefix="paper-ja-llm-", ignore_cleanup_errors=True) as cwd:  # no project instructions in scope
-        p = run_utf8(cmd, stdin=stdin, cwd=Path(cwd), timeout=timeout)
+        p = (run_utf8(cmd, stdin=stdin, cwd=Path(cwd), timeout=timeout) if sub_env is None
+             else run_utf8(cmd, stdin=stdin, cwd=Path(cwd), timeout=timeout, env=sub_env))
     if p.returncode != 0:
         error = RuntimeError(f"{cmd[0]} exited {p.returncode}: {(p.stderr or p.stdout)[-600:]}")
         error.output = f"{p.stderr}\n{p.stdout}"
@@ -89,8 +137,10 @@ def _agy_auth_failed(text: str) -> bool:
     return any(s in text.lower() for s in ("authentication failed", "please sign in"))
 
 
-def _agy(prompt: str, model: str, timeout: int) -> tuple[str, dict]:
+def _agy(prompt: str, model: str, timeout: int, effort: str | None = None) -> tuple[str, dict]:
     base = ["agy", "--print-timeout", "0", "--sandbox", "--disable-slash-commands"]
+    if effort and not model.endswith(f"-{effort}"):  # `gemini-4-neon-high` already names its effort
+        base += ["--effort", effort]
     limit = WIN_ARGV_LIMIT if sys.platform.startswith("win") else POSIX_ARGV_LIMIT
     fits = len(prompt) <= limit and not sys.platform.startswith("win")
     if fits and sys.platform.startswith("linux"):
@@ -164,8 +214,10 @@ def _parse_codex_jsonl_meta(stdout: str) -> tuple[str | None, int | None, int | 
     return resolved, in_tok, out_tok
 
 
-def call_llm(backend: str, system: str, user: str, model: str | None = None, timeout: int = 600) -> dict:
-    """Return {"text", "seconds", "input_tokens", "output_tokens", "cost_usd", "tokens_estimated", "resolved_model"}."""
+def call_llm(backend: str, system: str, user: str, model: str | None = None, timeout: int = 600, *,
+             effort: str | None = None) -> dict:
+    """Return {"text", "seconds", "input_tokens", "output_tokens", "cost_usd", "tokens_estimated", "resolved_model"}.
+    `effort` reaches the claude, codex and agy CLIs; the other backends have no such option and ignore it."""
     start = time.monotonic()
     in_tok = out_tok = cost = None
     resolved_model: str | None = model
@@ -182,6 +234,8 @@ def call_llm(backend: str, system: str, user: str, model: str | None = None, tim
                 cmd += ["--system-prompt", system]
         if model:
             cmd += ["--model", model]
+        if effort:
+            cmd += ["--effort", effort]
         data = json.loads(_run(cmd, stdin, timeout))
         if data.get("is_error"):
             raise RuntimeError(f"claude error: {str(data.get('result'))[:600]}")
@@ -193,7 +247,7 @@ def call_llm(backend: str, system: str, user: str, model: str | None = None, tim
     elif backend == "gemini":
         if shutil.which("agy"):
             eff_model = model or os.environ.get("PAPER_AUDIT_GEMINI_MODEL", "gemini-4-neon-high")
-            text, u = _agy(joined, eff_model, timeout)
+            text, u = _agy(joined, eff_model, timeout, effort)
             in_tok, out_tok = u.get("input_tokens"), u.get("output_tokens")
             resolved_model = eff_model
         elif shutil.which("gemini"):
@@ -206,7 +260,8 @@ def call_llm(backend: str, system: str, user: str, model: str | None = None, tim
             last = Path(out_dir) / "last.txt"
             stdout = _run(
                 ["codex", "exec", "--json", "--sandbox", "read-only", "--skip-git-repo-check",
-                 "--ephemeral", "-o", str(last)] + (["-m", model] if model else []) + ["-"],
+                 "--ephemeral", "-o", str(last)] + (["-m", model] if model else [])
+                + (["-c", f'model_reasoning_effort="{effort}"'] if effort else []) + ["-"],
                 joined,
                 timeout,
             )
@@ -256,7 +311,8 @@ def call_llm(backend: str, system: str, user: str, model: str | None = None, tim
             "resolved_model": resolved_model}
 
 
-def call_claude_vision(model: str, system: str, content: list[dict], timeout: int = 600) -> tuple[str, dict]:
+def call_claude_vision(model: str, system: str, content: list[dict], timeout: int = 600, *,
+                       effort: str | None = None) -> tuple[str, dict]:
     if len(system) > 4000 or (sys.platform.startswith("win") and "\n" in system):
         content = [{"type": "text", "text": system}, *content]
         system = "Follow the instructions at the start of the user message."
@@ -264,11 +320,17 @@ def call_claude_vision(model: str, system: str, content: list[dict], timeout: in
     cmd = ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
            "--tools", "", "--strict-mcp-config", "--safe-mode", "--no-session-persistence",
            "--model", model, "--system-prompt", system]
+    if effort:
+        cmd += ["--effort", effort]
+    sub_env = cli_subprocess_env()
     with tempfile.TemporaryDirectory(prefix="paper-ja-vision-", ignore_cleanup_errors=True) as cwd:
-        p = run_utf8(cmd, stdin=message + "\n", cwd=Path(cwd), timeout=timeout)
+        p = (run_utf8(cmd, stdin=message + "\n", cwd=Path(cwd), timeout=timeout) if sub_env is None
+             else run_utf8(cmd, stdin=message + "\n", cwd=Path(cwd), timeout=timeout, env=sub_env))
     result = _last_result_event(p.stdout)
     if p.returncode != 0 or result is None or result.get("is_error"):
-        raise RuntimeError(f"claude exited {p.returncode}: {(p.stderr or str(result))[-500:]}")
+        error = RuntimeError(f"claude exited {p.returncode}: {(p.stderr or str(result))[-500:]}")
+        error.output = p.stdout
+        raise error
     u = result.get("usage", {})
     return result.get("result", ""), {
         "input_tokens": sum(u.get(k) or 0 for k in

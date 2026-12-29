@@ -21,6 +21,34 @@
 }
 ```
 
+各工程の値には、優先順の候補リストと推論強度 `effort`（`low`・`medium`・`high`・`xhigh`・`max`）も書ける。文字列なら `"<llm>:<model>@<effort>"`、`auto_fill` と `audit_math` では `"<model>@<effort>"` と書く。
+
+```json
+{
+  "allow_payg_api": false,
+  "models": {
+    "audit_math": ["claude-opus-5-6@high", "claude-sonnet-5-6"],
+    "audit_primary": [
+      {"llm": "claude", "model": "claude-opus-5-6", "effort": "high"},
+      {"llm": "codex", "model": "gpt-6.1-sol"}
+    ],
+    "audit_verifier": [
+      {"llm": "gemini", "model": "gemini-4-neon-high"},
+      {"llm": "claude", "model": "claude-opus-5-6", "effort": "high"}
+    ]
+  }
+}
+```
+
+- **次の候補へ移る条件**：最初の呼び出しが、枠切れ・過負荷・残高不足・未ログインで断られたときだけ移り、stderr に `trying next candidate` と出す。応答の形式不正やタイムアウト、CLI の未導入、処理の途中で枠が切れた場合は移らない。
+- **品質の下限**：`audit-math`、`cross` 監査、`--emit-verify` は軽量モデルの候補を飛ばす。`cross` の検証役は、実際に選ばれた1次監査モデルと別会社の候補だけを試す。適格な候補がすべて使えなければ終了コード 1 で止まる。
+- **CLI 引数との関係**：`--model` を渡すとそのモデルに固定し、候補へは移らない。`--llm` だけなら、その LLM の候補に絞る。`--effort`・`--verifier-effort` は設定の `effort` より優先する。
+- **`effort` が効く範囲**：`claude`・`codex`・`agy` に渡す。`gemini` CLI と API 直接呼び出し（`anthropic`・`openai`）では無視する。モデル名が `-high` のように同じ強度で終わる `agy` のモデルには重ねて渡さない。
+- **従量課金 API**：`ANTHROPIC_API_KEY`・`OPENAI_API_KEY` があっても、既定では自動選択に使わず、`claude`・`codex` CLI 実行時にも子プロセス環境から外して定額サブスク枠を守る（検出キーは `doctor` に表示）。従量課金 API キーを使うには `"allow_payg_api": true` か環境変数 `PAPER_JA_ALLOW_PAYG_API=1` を設定するか、`--llm anthropic` 等を明示する。
+- **外部へ委譲した結果の採点**：`--apply-primary`・`--apply-verify` では候補リストの先頭を既定の実施者とみなすため、実際に読ませたモデルを `--llm`・`--model`（検証は `--verifier-llm`・`--verifier-model`）で必ず渡す。
+
+工程ごとの要件（画像入力の要否、軽量モデルの可否、パックでの委譲の可否、別会社の条件）は [stage-requirements.json](stage-requirements.json) にあり、外部のオーケストレータが担当モデルを選ぶときに読める。
+
 `paper_ja.py` は訳文監査の状態（`prose_trust`）と数式照合の状態（`math_trust`）を分けて判定し、全体の `reader_trust` を決定する。軽量ティア（`luna`、`haiku`、`flash`、`lite`、`mini`、`nano`、`helium`、`small`）は世代を問わず `audit-math`・`cross` 監査・`high` スタンプの対象外となる。
 
 ```bash

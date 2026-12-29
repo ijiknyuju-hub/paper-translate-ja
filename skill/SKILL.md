@@ -27,7 +27,7 @@ uv run --script "$S/paper_ja.py" doctor
 | TinyTeX（LuaLaTeX） | macOS / Linux：`curl -fsSL https://yihui.org/tinytex/install-bin-unix.sh \| sh`<br>Windows（PowerShell）：`powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://tinytex.yihui.org/install-bin-windows.ps1 \| iex"`<br>導入後、`doctor` が示す `tlmgr install ...` を実行し、`uv run --script "$S/paper_ja.py" doctor --compile-check` で初回フォントキャッシュを作る |
 | `PLAMO_API_KEY` | 環境変数または OS 資格情報ストアに登録する（コマンド引数・ログ・共有ファイルにキー値を書かない）。<br>macOS：`security add-generic-password -a "$USER" -s PLAMO_API_KEY -w`<br>Windows：システムの「環境変数」→ ユーザー環境変数に `PLAMO_API_KEY` を追加 |
 | `PAPER_JA_VAULT_DIR` | Obsidian Vault 内の出力先フォルダの絶対パス（未設定時は `~/Documents/Obsidian Vault/papers`、Windows の OneDrive Documents も自動探索。Obsidian を使わない場合は `translate` / `build` に `--out <出力先>` を渡す） |
-| 監査 CLI とモデル設定 | 契約中の CLI（`claude`、`agy`、`gemini`、`codex` のいずれか1つ以上）にログインし、`~/.config/paper-ja/settings.json` の `models` にその環境で実際に呼べるモデルを工程別（`auto_fill`、`audit_math`、`auto_glossary`、`audit_primary`、`audit_verifier`）に固定する（書式は [references/audit-and-errata.md](references/audit-and-errata.md)）。軽量モデル（`luna`、`haiku`、`flash`、`lite`、`mini`、`nano`、`helium`、`small`）は `audit-math` と `cross` 監査に使わない |
+| 監査 CLI とモデル設定 | 契約中の CLI（`claude`、`agy`、`gemini`、`codex` のいずれか1つ以上）にログインし、`~/.config/paper-ja/settings.json` の `models` にその環境で実際に呼べるモデルを工程別（`auto_fill`、`audit_math`、`auto_glossary`、`audit_primary`、`audit_verifier`）に固定する（優先順の候補リストと推論強度 `effort` も書ける。書式は [references/audit-and-errata.md](references/audit-and-errata.md)）。`ANTHROPIC_API_KEY`・`OPENAI_API_KEY` は従量課金になるため、`allow_payg_api: true` を設定しない限り自動選択では使わない。軽量モデル（`luna`、`haiku`、`flash`、`lite`、`mini`、`nano`、`helium`、`small`）は `audit-math` と `cross` 監査に使わない |
 | ローカル翻訳（任意） | オフラインや機密原稿用。LM Studio 等で PLaMo 3 Translate 8B GGUF と `llama-server` を配置（非標準パスは `PLAMO_GGUF_PATH`・`PLAMO_LLAMA_SERVER`） |
 
 完了条件：`uv run --script "$S/paper_ja.py" doctor --compile-check` が終了コード 0 を返すこと。
@@ -68,7 +68,7 @@ uv run --script "$S/paper_ja.py" apply "$P/_scratch/draft" "$P" \
 uv run --script "$S/paper_ja.py" audit-math "$P"
 ```
 
-- PDF 経路：`claude` が 220dpi 原典ページ画像と全数式を照合し、転記誤りを自動修正・LuaLaTeX 構文検査して `meta/math_audit.json` に記録する。`settings.json` の `models.audit_math` があればそれを使い、未設定時は1社契約環境で `claude-sonnet-5-6`、2社以上環境や `--model claude-opus-5-6` 明示時は `claude-opus-5-6` を使う（`claude` 未契約環境での手動照合手順は [references/audit-and-errata.md](references/audit-and-errata.md) を参照）。
+- PDF 経路：`claude` が 220dpi 原典ページ画像と全数式を照合し、転記誤りを自動修正・LuaLaTeX 構文検査して `meta/math_audit.json` に記録する。`settings.json` の `models.audit_math` があればそれを使い、未設定時は1社契約環境で `claude-sonnet-5-6`、2社以上環境や `--model claude-opus-5-6` 明示時は `claude-opus-5-6` を使う。候補リストがあれば、最初の呼び出しが枠切れ・未ログインだったときだけ次の非軽量 Claude モデルに替える（`claude` 未契約環境での手動照合手順は [references/audit-and-errata.md](references/audit-and-errata.md) を参照）。
 - TeX 経路：モデルを呼ばず、`equations.json` の式番号と `$P/SOURCE.txt` の原典 PDF を突き合わせる。
 - 終了コードが 0 以外のときは `$P/_scratch/math-audit/report.json` の `unresolved`・`unlocated` を原典で確かめて修正し、再実行する。`source_erratum_suspects` は原論文側の誤植疑いのため勝手に書き換えず記録に残す。
 
@@ -96,8 +96,8 @@ uv run --script "$S/paper_ja.py" audit "$P" --stamp
 uv run --script "$S/paper_ja.py" build "$P" --overwrite-edits
 ```
 
-- `settings.json` の `models` があればその固定設定を使い、設定先 CLI が未ログインや枠外のときは別モデルへ黙って劣化せず冒頭の疎通確認で停止する。未設定時は `--mode auto`（既定）で2社以上ログイン済みなら異社クロス検証 `cross`（数式照合と合わせて `reader_trust: high`）、1社のみなら `claude-sonnet-5-6` 既定の独立2パス検証 `single`（`reader_trust: ai_checked`）を選ぶ。
-- T3 Code などサブエージェント委譲ツールを持つ環境では、単体 CLI の代わりに `audit "$P" --emit-verify` で1次監査と盲検パック出力を行い、別会社モデルへ非同期委譲した応答 JSON を `audit "$P" --apply-verify <reply.json> --verifier-llm <llm> --verifier-model <model> --stamp` で採点・スタンプできる（手順は [references/audit-and-errata.md](references/audit-and-errata.md)）。
+- `settings.json` の `models` があればその固定設定を使い、設定先 CLI が未ログインや枠切れのときは、候補リストに書いた次の候補だけを冒頭の疎通確認で試し、適格な候補がなければ停止する（`cross` では軽量モデルと1次監査と同じ会社の検証モデルを候補から外す）。推論強度は `--effort`・`--verifier-effort` でも指定できる。未設定時は `--mode auto`（既定）で2社以上ログイン済みなら異社クロス検証 `cross`（数式照合と合わせて `reader_trust: high`）、1社のみなら `claude-sonnet-5-6` 既定の独立2パス検証 `single`（`reader_trust: ai_checked`）を選ぶ。
+- T3 Code などサブエージェント委譲ツールを持つ環境では、単体 CLI の代わりに `audit "$P" --emit-verify` で1次監査と盲検パック出力を行い、別会社モデルへ非同期委譲した応答 JSON を `audit "$P" --apply-verify <reply.json> --verifier-llm <llm> --verifier-model <model> --stamp` で採点・スタンプできる（手順は [references/audit-and-errata.md](references/audit-and-errata.md)）。工程ごとに必要な能力と委譲の可否は [references/stage-requirements.json](references/stage-requirements.json) にある。
 - `audit` が終了コード 0 以外のとき、または原論文自体に数式の誤植・不整合が見つかったときは [references/audit-and-errata.md](references/audit-and-errata.md) に従う。
 
 完了条件：`audit` が終了コード 0 で、最終 `build` 後の `paper.ja.md` が環境に応じた目標信頼度（2社環境は `high`、1社環境は `ai_checked`）になっていること。

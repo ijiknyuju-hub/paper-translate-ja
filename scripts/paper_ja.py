@@ -24,7 +24,7 @@ if _SCRIPT_DIR not in sys.path:
 
 from common import atomic_write_json, configure_utf8_stdio, extract_cell_math_spans, sha256_text  # noqa: E402
 from llm_client import LLM_BACKENDS  # noqa: E402
-from platform_config import load_user_settings, resolve_vault_papers_dir  # noqa: E402
+from platform_config import EFFORT_LEVELS, load_user_settings, resolve_vault_papers_dir  # noqa: E402
 
 
 DEFAULT_VAULT_PAPERS = resolve_vault_papers_dir()
@@ -361,6 +361,7 @@ def main(argv: list[str] | None = None) -> int:
     p_af.add_argument("draft_dir", type=Path)
     p_af.add_argument("--model", default=None,
                       help="Vision model (default: settings.models.auto_fill, else claude-sonnet-5-6)")
+    p_af.add_argument("--effort", choices=EFFORT_LEVELS, default=None, help="Reasoning effort (default: settings)")
     p_af.add_argument("--workers", type=int, default=3)
 
     p_ca = sub.add_parser("check-arxiv", help="Look for public arXiv TeX source (sends the title to arXiv)")
@@ -402,6 +403,8 @@ def main(argv: list[str] | None = None) -> int:
     p_aud.add_argument("paper_dir", type=Path)
     for opt in ("--llm", "--model", "--verifier-llm", "--verifier-model", "--mode"):
         p_aud.add_argument(opt, default=None)
+    for opt in ("--effort", "--verifier-effort"):
+        p_aud.add_argument(opt, choices=EFFORT_LEVELS, default=None, help="Reasoning effort (default: settings)")
     p_aud.add_argument("--shards", type=int, default=None)
     p_aud.add_argument("--max-repair-rounds", type=int, default=None)
     p_aud.add_argument("--apply-primary", type=Path, default=None)
@@ -413,6 +416,7 @@ def main(argv: list[str] | None = None) -> int:
     p_am.add_argument("paper_dir", type=Path)
     p_am.add_argument("--model", default=None,
                       help="Vision model (default: auto — claude-sonnet-5-6 with <=1 LLM vendor, claude-opus-5-6 with >=2)")
+    p_am.add_argument("--effort", choices=EFFORT_LEVELS, default=None, help="Reasoning effort (default: settings)")
     p_am.add_argument("--reuse-cache-model", action="append", default=[],
                       help="Additional non-lightweight model ID whose cached OK entries may be reused")
     p_am.add_argument("--apply-pack", type=Path, default=None)
@@ -423,6 +427,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ag.add_argument("paper_dir", type=Path)
     p_ag.add_argument("--llm", choices=LLM_BACKENDS + ("auto",), default=None)
     p_ag.add_argument("--model", default=None)
+    p_ag.add_argument("--effort", choices=EFFORT_LEVELS, default=None, help="Reasoning effort (default: settings)")
     p_ag.add_argument("--dry-run", action="store_true")
 
     p_vf = sub.add_parser("verify", help="Run mechanical alignment, anti-compression, math, and render checks")
@@ -490,14 +495,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "auto-fill":
-        from audit_math import auto_fill_draft, resolve_auto_fill_model
+        from audit_math import auto_fill_draft, resolve_auto_fill_candidates
 
         try:
             settings = load_user_settings(strict=True)
         except ValueError as exc:
             ap.error(str(exc))
-        eff_model = resolve_auto_fill_model(args.model, settings=settings)
-        res = auto_fill_draft(args.draft_dir, model=eff_model, workers=args.workers)
+        attempts = resolve_auto_fill_candidates(args.model, args.effort, settings=settings)
+        # A named model is pinned; leave the choice to auto_fill_draft when there are candidates to fall back to.
+        options = {"model": attempts[0]["model"]} if len(attempts) == 1 else {"settings": settings}
+        effort = attempts[0]["effort"] if len(attempts) == 1 else args.effort
+        res = auto_fill_draft(args.draft_dir, workers=args.workers, **options, **({"effort": effort} if effort else {}))
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 1 if res.get("call_errors") else 0
 
@@ -528,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
         import audit_paper
 
         forwarded = [str(args.paper_dir)]
-        for name in ("llm", "model", "verifier_llm", "verifier_model", "mode", "shards",
+        for name in ("llm", "model", "effort", "verifier_llm", "verifier_model", "verifier_effort", "mode", "shards",
                      "max_repair_rounds", "apply_primary", "apply_verify"):
             value = getattr(args, name)
             if value is not None:
@@ -541,6 +549,7 @@ def main(argv: list[str] | None = None) -> int:
         import audit_math
 
         forwarded = [str(args.paper_dir)] + (["--model", args.model] if args.model else [])
+        forwarded += ["--effort", args.effort] if args.effort else []
         for m in args.reuse_cache_model:
             forwarded += ["--reuse-cache-model", m]
         if args.apply_pack is not None:
@@ -555,10 +564,9 @@ def main(argv: list[str] | None = None) -> int:
             settings = load_user_settings(strict=True)
         except ValueError as exc:
             ap.error(str(exc))
-        res = (generate_glossary(args.paper_dir, backend=args.llm, model=args.model,
-                                 dry_run=args.dry_run, settings=settings)
-               if settings else generate_glossary(args.paper_dir, backend=args.llm,
-                                                  model=args.model, dry_run=args.dry_run))
+        res = generate_glossary(args.paper_dir, backend=args.llm, model=args.model, dry_run=args.dry_run,
+                                **({"effort": args.effort} if args.effort else {}),
+                                **({"settings": settings} if settings else {}))
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 

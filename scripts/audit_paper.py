@@ -25,9 +25,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from auto_glossary import load_glossary_data, term_matches  # noqa: E402
 from common import (atomic_write_text, configure_utf8_stdio, extract_cell_math_spans,  # noqa: E402
                     strip_cell_math_spans, update_translation_meta)
-from llm_client import VENDORS, call_llm, vendor_of  # noqa: E402
-from platform_config import (SINGLE_CLAUDE_MODEL, audit_stamp_uses_lightweight, detect_available_llms,  # noqa: E402
-                             is_lightweight_model, load_user_settings, pick_default_llm)
+from llm_client import VENDORS, call_llm, is_quota_or_auth_error, report_fallback, vendor_of  # noqa: E402
+from platform_config import (EFFORT_LEVELS, SINGLE_CLAUDE_MODEL, audit_stamp_uses_lightweight,  # noqa: E402
+                             describe_candidate, detect_available_llms, is_lightweight_model, load_user_settings,
+                             pick_default_llm, stage_attempts)
 from paper_ir import auditable_hashes, is_reference_stem, list_table_tsvs, load_paper_document  # noqa: E402
 
 PH_RE = re.compile(r"⟦(?:EQ|IM|TABLE|FIG):[^⟧]+⟧")
@@ -1203,14 +1204,16 @@ def resolve_audit_plan(
     mode: str = "auto",
     *,
     settings: dict | None = None,
+    found: dict | None = None,
 ) -> dict:
-    """Pick cross / single / none and the concrete primary and verifier (backend, model)."""
+    """Pick cross / single / none and the concrete primary and verifier (backend, model).
+    Uses the first configured candidate of each role; `found` reuses an earlier `detect_available_llms()`."""
     if mode not in ("auto", "cross", "single"):
         raise ValueError(f"audit mode must be auto, cross or single: {mode!r}")
     models_cfg = (settings or {}).get("models") or {}
     p_cfg = models_cfg.get("audit_primary") or {}
     v_cfg = models_cfg.get("audit_verifier") or {}
-    found = detect_available_llms()
+    found = detect_available_llms() if found is None else found
 
     if llm not in (None, "", "auto"):
         if not model and p_cfg.get("llm") in (None, llm):
@@ -1293,6 +1296,89 @@ def resolve_audit_plan(
             )
     return {"mode": resolved, "llm": llm, "model": model, "verifier_llm": verifier_llm,
             "verifier_model": verifier_model}
+
+
+def _verifier_options(primary: dict, verifiers: list[dict], cli_llm: str | None, cli_effort: str | None, mode: str,
+                      found: dict) -> tuple[str | None, list[dict], ValueError | None]:
+    """(mode, verifier candidates allowed beside this primary, why a candidate was refused)."""
+    plans, refused = [], None
+    for v in verifiers:
+        # A configured verifier goes in as settings and a CLI one as an argument: resolve_audit_plan treats them differently.
+        from_cli = cli_llm is not None
+        try:
+            plan = resolve_audit_plan(primary["llm"], primary["model"], v["llm"] if from_cli else None,
+                                      v["model"] if from_cli or v["llm"] is None else None, mode,
+                                      settings=None if from_cli else {"models": {"audit_verifier": v}}, found=found)
+        except ValueError as exc:
+            refused = refused or exc
+            continue
+        own = plan["verifier_llm"] == v["llm"]
+        effort = v["effort"]
+        if plan["mode"] == "single" and not own:  # the primary model verifies itself, with its own effort by default
+            effort = (cli_effort if v["llm"] not in (None, "same") else effort) or primary["effort"]
+        plans.append((own, plan, effort))
+    # One cross-vendor candidate is enough for `cross`; a same-vendor one never weakens it to `single`.
+    resolved = "cross" if any(plan["mode"] == "cross" for _, plan, _ in plans) else (plans[0][1]["mode"] if plans else None)
+    plans = [x for x in plans if x[1]["mode"] == resolved]
+    if resolved == "single":
+        plans = [x for x in plans if x[0]] or plans[:1]
+    options: list[dict] = []
+    for _, plan, effort in plans:
+        option = {"llm": plan["verifier_llm"], "model": plan["verifier_model"], "effort": effort,
+                  "primary_model": plan["model"]}
+        if option not in options:
+            options.append(option)
+    return resolved, options, refused
+
+
+def resolve_audit_candidates(
+    llm: str | None,
+    model: str | None,
+    verifier_llm: str | None,
+    verifier_model: str | None,
+    mode: str = "auto",
+    *,
+    effort: str | None = None,
+    verifier_effort: str | None = None,
+    emit_verify: bool = False,
+    settings: dict | None = None,
+) -> tuple[str, list[dict], list[str]]:
+    """(mode, primaries in priority order, notes on refused primaries).
+
+    Each primary is `{llm, model, effort, verifiers: [{llm, model, effort}]}`. The first usable primary fixes the
+    mode, so a later candidate cannot turn a cross audit into a single one. For cross audits and `emit_verify`
+    lightweight models are left out, and a primary only lists verifiers from other vendors."""
+    found = detect_available_llms()
+    primaries = [{**c, "llm": c["llm"] or pick_default_llm(found)}
+                 for c in stage_attempts("audit_primary", llm, model, effort, settings=settings)]
+    if verifier_llm in ("none", "same"):
+        verifiers = [{"llm": verifier_llm, "model": verifier_model, "effort": verifier_effort}]
+    else:
+        verifiers = stage_attempts("audit_verifier", verifier_llm, verifier_model, verifier_effort, settings=settings)
+    usable: list[dict] = []
+    fixed_mode: str | None = None
+    notes: list[str] = []
+    refused: ValueError | None = None
+    for primary in primaries:
+        if emit_verify:
+            resolved, options, why = "emit_verify", [], None
+            if is_lightweight_model(primary["model"]):
+                why = ValueError(f"--emit-verify refuses lightweight primary model {primary['model']!r}")
+        else:
+            resolved, options, why = _verifier_options(primary, verifiers, verifier_llm, verifier_effort,
+                                                       fixed_mode if fixed_mode in ("cross", "single") else mode, found)
+        if why is not None and not options:
+            refused = refused or why
+            notes.append(f"{describe_candidate(primary)}: {why}")
+            continue
+        fixed_mode = fixed_mode or resolved
+        if options:
+            primary = {**primary, "model": options[0].pop("primary_model")}
+        usable.append({**primary, "verifiers": [{k: o[k] for k in ("llm", "model", "effort")} for o in options
+                                                if o["llm"] != "none"]})
+    if not usable:
+        raise refused
+    return fixed_mode, usable, notes
 
 
 def _extract_pack_meta(text: str) -> tuple[str | None, int | None]:
@@ -1885,11 +1971,69 @@ def apply_verification_reply(
     return report
 
 
-def _preflight_probe(backend: str, model: str | None, prompt: str, timeout: int) -> str | None:
+def _preflight_probe(backend: str, model: str | None, prompt: str, timeout: int, effort: str | None = None) -> str | None:
     """Fail-fast check before running multi-shard audits or editing files; returns resolved_model if reported."""
-    resp = call_llm(backend, prompt, "Items:\n[]", model, min(timeout, 90))
+    resp = call_llm(backend, prompt, "Items:\n[]", model, min(timeout, 90), **({"effort": effort} if effort else {}))
     resolved = resp.get("resolved_model")
     return resolved.strip() if isinstance(resolved, str) and resolved.strip() else model
+
+
+def _select_available_pair(
+    primaries: list[dict], timeout: int
+) -> tuple[dict, str | None, dict | None, str | None]:
+    """Find the first (primary, verifier) pair where both answer the preflight probe.
+    Caches probed (llm, model, effort) results and backtracks to the next primary if all verifiers for the
+    current primary fail with quota/auth errors."""
+    cache: dict[tuple[str, str | None, str | None], tuple[bool, object]] = {}
+
+    def probe_once(cand: dict, prompt: str) -> str | None:
+        key = (cand["llm"], cand["model"], cand.get("effort"))
+        if key in cache:
+            ok, val = cache[key]
+            if ok:
+                return val
+            raise val
+        try:
+            res = _preflight_probe(cand["llm"], cand["model"], prompt, timeout, cand.get("effort"))
+            cache[key] = (True, res)
+            return res
+        except Exception as exc:
+            cache[key] = (False, exc)
+            raise
+
+    if not primaries:
+        raise ValueError("no candidate to probe")
+
+    for p_idx, primary in enumerate(primaries):
+        next_primary = primaries[p_idx + 1] if p_idx + 1 < len(primaries) else None
+        try:
+            resolved_primary = probe_once(primary, PRIMARY_PROMPT)
+        except Exception as exc:
+            if next_primary is None or not is_quota_or_auth_error(exc):
+                raise
+            report_fallback("audit", primary, exc, next_primary)
+            continue
+
+        verifiers = primary.get("verifiers") or []
+        if not verifiers:
+            return primary, resolved_primary, None, None
+
+        for v_idx, v_cand in enumerate(verifiers):
+            next_v = verifiers[v_idx + 1] if v_idx + 1 < len(verifiers) else None
+            if (v_cand["llm"], v_cand["model"]) == (primary["llm"], primary["model"]):
+                return primary, resolved_primary, v_cand, resolved_primary
+            try:
+                resolved_v = probe_once(v_cand, VERIFY_PROMPT)
+                return primary, resolved_primary, v_cand, resolved_v
+            except Exception as exc:
+                if next_v is not None and is_quota_or_auth_error(exc):
+                    report_fallback("audit", v_cand, exc, next_v)
+                    continue
+                if next_primary is not None and is_quota_or_auth_error(exc):
+                    report_fallback("audit", v_cand, exc, next_primary)
+                    break
+                raise
+    raise ValueError("no candidate to probe")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1903,6 +2047,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--verifier-llm", choices=backends + ["none", "same"],
                     help="default: settings.models.audit_verifier, else another vendor (cross) or --llm (single)")
     ap.add_argument("--verifier-model")
+    ap.add_argument("--effort", choices=EFFORT_LEVELS, default=None,
+                    help="primary reasoning effort (default: settings, else the CLI's own)")
+    ap.add_argument("--verifier-effort", choices=EFFORT_LEVELS, default=None,
+                    help="verifier reasoning effort (default: settings, else the CLI's own)")
     ap.add_argument("--shards", type=int, default=4)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--timeout", type=int, default=600)
@@ -2012,56 +2160,43 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report["passed"] and not stamp_failed else 1
 
     try:
-        if a.emit_verify:
-            p_cfg = ((settings.get("models") or {}).get("audit_primary")) or {}
-            found = detect_available_llms()
-            if a.llm not in (None, "", "auto"):
-                p_llm = a.llm
-                p_model = a.model or (p_cfg.get("model") if p_cfg.get("llm") in (None, p_llm) else None)
-            else:
-                p_llm = p_cfg.get("llm") or pick_default_llm(found)
-                p_model = a.model or (p_cfg.get("model") if p_cfg.get("llm") in (None, p_llm) else None)
-            if is_lightweight_model(p_model):
-                raise ValueError(f"--emit-verify refuses lightweight primary model {p_model!r}")
-            plan = {"mode": "emit_verify", "llm": p_llm, "model": p_model,
-                    "verifier_llm": "none", "verifier_model": None}
-        else:
-            plan = resolve_audit_plan(
-                a.llm,
-                a.model,
-                a.verifier_llm,
-                a.verifier_model,
-                a.mode or settings.get("default_audit_mode") or "auto",
-                settings=settings,
-            )
+        mode, primaries, notes = resolve_audit_candidates(
+            a.llm,
+            a.model,
+            a.verifier_llm,
+            a.verifier_model,
+            a.mode or settings.get("default_audit_mode") or "auto",
+            effort=a.effort,
+            verifier_effort=a.verifier_effort,
+            emit_verify=a.emit_verify,
+            settings=settings,
+        )
     except ValueError as exc:
         ap.error(str(exc))
-    llm, model, vb, vmodel = (plan[k] for k in ("llm", "model", "verifier_llm", "verifier_model"))
 
     # Fail-fast preflight probe before running full shards or patching files on disk.
     try:
-        resolved_primary = _preflight_probe(llm, model, PRIMARY_PROMPT, a.timeout)
-        resolved_verifier = None
-        if vb != "none":
-            if (vb, vmodel) == (llm, model):
-                resolved_verifier = resolved_primary
-            else:
-                resolved_verifier = _preflight_probe(vb, vmodel, VERIFY_PROMPT, a.timeout)
+        primary, resolved_primary, verifier_cand, resolved_verifier = _select_available_pair(primaries, a.timeout)
     except Exception as exc:
         print(f"[audit] preflight failed before editing files: {exc}", file=sys.stderr)
+        for note in notes:
+            print(f"[audit] not tried: {note}", file=sys.stderr)
         return 1
+    llm, model, effort = primary["llm"], primary["model"], primary["effort"]
+    vb, vmodel, veffort = ((verifier_cand["llm"], verifier_cand["model"], verifier_cand["effort"])
+                           if verifier_cand else ("none", None, None))
 
     # Prefer concrete resolved model ID returned by the backend over a CLI alias or None.
     eff_model = resolved_primary or model
     eff_vmodel = resolved_verifier or vmodel
-    if plan["mode"] in ("cross", "emit_verify"):
-        roles_to_check = (("primary", model, eff_model),) if plan["mode"] == "emit_verify" else (
+    if mode in ("cross", "emit_verify"):
+        roles_to_check = (("primary", model, eff_model),) if mode == "emit_verify" else (
             ("primary", model, eff_model), ("verifier", vmodel, eff_vmodel)
         )
         for role_name, req_m, res_m in roles_to_check:
             if not res_m or res_m == "default":
                 print(
-                    f"[audit] error: {plan['mode']} could not determine concrete {role_name} model ID; "
+                    f"[audit] error: {mode} could not determine concrete {role_name} model ID; "
                     f"pass --{'verifier-' if role_name == 'verifier' else ''}model explicitly or set models in "
                     "~/.config/paper-ja/settings.json",
                     file=sys.stderr,
@@ -2070,14 +2205,15 @@ def main(argv: list[str] | None = None) -> int:
             if is_lightweight_model(req_m) or is_lightweight_model(res_m):
                 shown = res_m if is_lightweight_model(res_m) else req_m
                 print(
-                    f"[audit] error: {plan['mode']} refuses lightweight {role_name} model {shown!r}; "
+                    f"[audit] error: {mode} refuses lightweight {role_name} model {shown!r}; "
                     "configure a standard/frontier model in ~/.config/paper-ja/settings.json or pass --mode single",
                     file=sys.stderr,
                 )
                 return 1
 
-    def adapter(backend, model_name):
-        return lambda system, user: call_llm(backend, system, user, model_name, a.timeout)
+    def adapter(backend, model_name, level):
+        options = {"effort": level} if level else {}
+        return lambda system, user: call_llm(backend, system, user, model_name, a.timeout, **options)
 
     def label(backend, model_name):
         return f"{backend}:{model_name or 'default'} ({vendor_of(backend, model_name)})"
@@ -2085,18 +2221,18 @@ def main(argv: list[str] | None = None) -> int:
     reviewers = [f"{llm}:{eff_model or 'default'}"]
     verifier = None
     if vb != "none":
-        verifier = adapter(vb, vmodel)  # every call is a fresh session, also in single mode
+        verifier = adapter(vb, vmodel, veffort)  # every call is a fresh session, also in single mode
         reviewers.append(f"{vb}:{eff_vmodel or 'default'}")
-    print(f"[audit] mode={plan['mode']} primary={label(llm, eff_model)} "
+    print(f"[audit] mode={mode} primary={label(llm, eff_model)} "
           f"verifier={'none' if verifier is None else label(vb, eff_vmodel)}", file=sys.stderr)
     identities = {
         "llm": llm,
         "model": eff_model,
         "verifier_llm": vb,
         "verifier_model": eff_vmodel,
-        "require_resolved_models": plan["mode"] == "cross",
+        "require_resolved_models": mode == "cross",
     }
-    report = audit_paper(a.paper_dir, adapter(llm, model), verifier, shards=a.shards, seed=a.seed,
+    report = audit_paper(a.paper_dir, adapter(llm, model, effort), verifier, shards=a.shards, seed=a.seed,
                          apply_minor=a.apply_minor, dry_run=a.dry_run, stamp=a.stamp, reviewers=reviewers,
                          max_repair_rounds=a.max_repair_rounds, identities=identities)
     pack_info = None

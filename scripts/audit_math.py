@@ -34,7 +34,7 @@ import platform_config
 from audit_paper import read_tsv
 from common import (atomic_write_text, configure_utf8_stdio, extract_cell_math_spans, sha256_file,
                     sha256_text, strip_cell_math_spans, unsafe_tex, update_translation_meta)
-from llm_client import call_claude_vision
+from llm_client import call_claude_vision, is_quota_or_auth_error, report_fallback
 from math_extract_v2 import pdf_tag_hits, validate_draft_dir
 from paper_ir import (find_source_pdf, has_unconverted_tokens, is_reference_stem, is_tex_source, list_table_tsvs,
                       math_audit_hashes)
@@ -45,31 +45,44 @@ AUTO_FILL_DEFAULT_MODEL = platform_config.AUTO_FILL_DEFAULT_MODEL
 MIN_CANARY_RECALL = 0.85
 
 
+def _vision_attempts(stage: str, model: str | None, effort: str | None, settings: dict | None) -> list[dict]:
+    """Claude Vision candidates of `stage` after CLI overrides; `model` None means "use the stage default"."""
+    pinned = (model.strip() if isinstance(model, str) else "") or None
+    if pinned and pinned.lower() == "auto":
+        pinned = None
+    return [{**c, "llm": "claude"} for c in
+            platform_config.stage_attempts(stage, None, pinned, effort, settings=settings)]
+
+
+def resolve_auto_fill_candidates(model: str | None = None, effort: str | None = None, *,
+                                 settings: dict | None = None) -> list[dict]:
+    """`{llm, model, effort}` to try in order: CLI > settings.models.auto_fill > claude-sonnet-5-6."""
+    return [{**c, "model": c["model"] or AUTO_FILL_DEFAULT_MODEL}
+            for c in _vision_attempts("auto_fill", model, effort, settings)]
+
+
 def resolve_auto_fill_model(model: str | None = None, *, settings: dict | None = None) -> str:
-    """Resolve auto-fill Vision model: CLI > settings.models.auto_fill > claude-sonnet-5-6."""
-    if isinstance(model, str):
-        cleaned = model.strip()
-        if cleaned and cleaned.lower() != "auto":
-            return cleaned
-    cfg = ((settings or {}).get("models") or {}).get("auto_fill") or {}
-    if cfg.get("model"):
-        return str(cfg["model"]).strip()
-    return AUTO_FILL_DEFAULT_MODEL
+    """Model of the first auto-fill candidate."""
+    return resolve_auto_fill_candidates(model, settings=settings)[0]["model"]
+
+
+def resolve_audit_math_candidates(model: str | None = None, effort: str | None = None, *,
+                                  settings: dict | None = None) -> list[dict]:
+    """`{llm, model, effort}` to try in order: CLI > settings.models.audit_math > auto (Sonnet for <=1 vendor, else Opus).
+    Lightweight candidates are dropped; when nothing else is left the first one is returned for the caller to refuse."""
+    attempts = _vision_attempts("audit_math", model, effort, settings)
+    if any(c["model"] is None for c in attempts):
+        vendors = platform_config.detect_available_llms().get("vendors", [])
+        default = SINGLE_VENDOR_MODEL if len(vendors) <= 1 else DEFAULT_MODEL
+        attempts = [{**c, "model": c["model"] or default} for c in attempts]
+    return [c for c in attempts if not platform_config.is_lightweight_model(c["model"])] or attempts[:1]
 
 
 def resolve_audit_math_model(model: str | None = None, *, settings: dict | None = None) -> str:
-    """Resolve audit-math Vision model: CLI > settings.models.audit_math > auto (Sonnet for <=1 vendor, else Opus)."""
-    if isinstance(model, str):
-        cleaned = model.strip()
-        if cleaned and cleaned.lower() != "auto":
-            return cleaned
-    cfg = ((settings or {}).get("models") or {}).get("audit_math") or {}
-    if cfg.get("model"):
-        return str(cfg["model"]).strip()
-    llm_check = platform_config.detect_available_llms()
-    if len(llm_check.get("vendors", [])) <= 1:
-        return SINGLE_VENDOR_MODEL
-    return DEFAULT_MODEL
+    """Model of the first audit-math candidate."""
+    return resolve_audit_math_candidates(model, settings=settings)[0]["model"]
+
+
 MAX_DROP_CHECKS = 15
 BATCH_ITEMS = 30
 IM_TOKEN = re.compile(r"⟦IM:([A-Za-z0-9._-]+)⟧")
@@ -639,9 +652,15 @@ def make_batches(items: list[dict]) -> list[list[dict]]:
     return [group[i:i + BATCH_ITEMS] for _, group in sorted(by_page.items()) for i in range(0, len(group), BATCH_ITEMS)]
 
 
+class ModelUnavailable(Exception):
+    """The model refused its first call (quota or login) and another candidate can still take over."""
+
+
 class Reader:
-    def __init__(self, doc, model: str, vision, workers: int):
+    def __init__(self, doc, model: str, vision, workers: int, *, effort: str | None = None, has_fallback: bool = False):
         self.doc, self.model, self.vision, self.workers = doc, model, vision, workers
+        self.options = {"effort": effort} if effort else {}
+        self.has_fallback = has_fallback
         self.tiles: dict[int, list] = {}
         self.calls: list[dict] = []
         self.errors: list[str] = []
@@ -678,18 +697,24 @@ class Reader:
 
         def one(batch: list[dict]) -> list[dict]:
             try:
-                text, usage = self.vision(self.model, SYSTEM_PROMPT, self._content(batch))
+                text, usage = self.vision(self.model, SYSTEM_PROMPT, self._content(batch), **self.options)
                 self.calls.append(usage)
                 return parse_reply(text)
             except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                if self.has_fallback and not self.calls and is_quota_or_auth_error(exc):
+                    raise ModelUnavailable(str(exc)) from exc
                 self.errors.append(f"{type(exc).__name__}: {str(exc)[:200]}")
                 return []
 
         replies: dict[str, dict] = {}
         pending = batches
         for _ in range(2):
+            queue = pending
+            if self.has_fallback and not self.calls and queue:  # one call decides whether this model is usable
+                replies.update({str(r["id"]): r for r in one(queue[0])})
+                queue = queue[1:]
             with ThreadPoolExecutor(max_workers=self.workers) as ex:
-                for out in ex.map(one, pending):
+                for out in ex.map(one, queue):
                     replies.update({str(r["id"]): r for r in out})
             pending = [rest for b in pending if (rest := [it for it in b if verdict(replies.get(it["id"])) == "unreadable"])]
             if not pending:
@@ -1243,12 +1268,28 @@ def _finish_audit(paper_dir: Path, data: dict, items: list[dict], *, model: str,
 
 
 def audit_math(paper_dir: Path, model: str | None = None, vision=None, dry_run: bool = False,
-               workers: int = 3, compiler=None, use_cache: bool = True, *, settings: dict | None = None,
-               reuse_cache_models: list[str] | None = None) -> dict:
-    t0 = time.time()
+               workers: int = 3, compiler=None, use_cache: bool = True, *, effort: str | None = None,
+               settings: dict | None = None, reuse_cache_models: list[str] | None = None) -> dict:
+    """Audit with the first usable candidate. A model is replaced only before its first successful call, so one
+    model reads the whole paper together with its canaries."""
     paper_dir = Path(paper_dir).resolve()
     if is_tex_source(paper_dir):
         return verify_tex_tags(paper_dir, dry_run)
+    attempts = resolve_audit_math_candidates(model, effort, settings=settings)
+    for cand, following in zip(attempts, [*attempts[1:], None]):
+        try:
+            return _audit_math_with(paper_dir, cand["model"], vision, dry_run, workers, compiler, use_cache,
+                                    effort=cand["effort"], has_fallback=following is not None, settings=settings,
+                                    reuse_cache_models=reuse_cache_models)
+        except ModelUnavailable as exc:
+            report_fallback("audit-math", cand, exc, following)
+    raise AssertionError("the last candidate never raises ModelUnavailable")
+
+
+def _audit_math_with(paper_dir: Path, model: str, vision, dry_run: bool, workers: int, compiler, use_cache: bool, *,
+                     effort: str | None, has_fallback: bool, settings: dict | None,
+                     reuse_cache_models: list[str] | None) -> dict:
+    t0 = time.time()
     model, _, lookup_models = _resolve_models(model, reuse_cache_models, settings)
     pdf = find_source_pdf(paper_dir)
     if pdf is None:
@@ -1264,7 +1305,7 @@ def audit_math(paper_dir: Path, model: str | None = None, vision=None, dry_run: 
         pdf_sha256 = sha256_file(pdf)
         _, cache_store = _load_cache_store(paper_dir)
 
-        reader = Reader(doc, model, vision, workers)
+        reader = Reader(doc, model, vision, workers, effort=effort, has_fallback=has_fallback)
         replies, cached_model_by_id, pending_items = _split_cached(
             items, cache_store, pdf_sha256, lookup_models, use_cache)
         cached_hits = len(replies)
@@ -1714,12 +1755,13 @@ def auto_fill_draft(
     draft_dir: Path,
     *,
     model: str | None = None,
+    effort: str | None = None,
     workers: int = 3,
     vision=None,
     settings: dict | None = None,
 ) -> dict:
     """One-pass Vision auto-drafting of unresolved math-map candidates and numbered equations."""
-    model = resolve_auto_fill_model(model, settings=settings)
+    attempts = resolve_auto_fill_candidates(model, effort, settings=settings)
     draft_dir = Path(draft_dir).resolve()
     validate_draft_dir(draft_dir)
     summary_path = draft_dir / "summary.v2.json"
@@ -1842,7 +1884,7 @@ def auto_fill_draft(
             batches = make_batches(work_items)
             tiles = {p: page_tiles(doc[p - 1]) for p in sorted({it["page"] for it in work_items})}
 
-            def _run_batch(batch: list[dict]) -> tuple[list[dict], dict | None]:
+            def _run_batch(batch: list[dict], cand: dict) -> tuple[list[dict], dict | None, Exception | None]:
                 content: list[dict] = []
                 for page in sorted({it["page"] for it in batch}):
                     for label, png in tiles[page]:
@@ -1860,19 +1902,31 @@ def auto_fill_draft(
                 } for it in batch]
                 content.append({"type": "text", "text": "Items:\n" + json.dumps(listing, ensure_ascii=False, indent=1)})
                 try:
-                    text, usage = vision(model, AUTO_FILL_SYSTEM_PROMPT, content)
+                    text, usage = vision(cand["model"], AUTO_FILL_SYSTEM_PROMPT, content,
+                                         **({"effort": cand["effort"]} if cand["effort"] else {}))
                     return parse_reply(text), usage if isinstance(usage, dict) else None, None
                 except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-                    return [], None, f"{type(exc).__name__}: {str(exc)[:200]}"
+                    return [], None, exc
+
+            done: list[tuple] = []
+            for cand, following in zip(attempts, attempts[1:]):  # the first batch decides whether a model is usable
+                first = _run_batch(batches[0], cand)
+                if first[2] is None or not is_quota_or_auth_error(first[2]):
+                    done.append(first)
+                    break
+                report_fallback("auto-fill", cand, first[2], following)
+            else:
+                cand = attempts[-1]
+            with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+                done += ex.map(lambda b: _run_batch(b, cand), batches[len(done):])
 
             replies: dict[str, dict] = {}
-            with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-                for out, usage, err in ex.map(_run_batch, batches):
-                    if usage is not None:
-                        calls.append(usage)
-                    if err is not None:
-                        call_errors.append(err)
-                    replies.update({str(r["id"]): r for r in out})
+            for out, usage, exc in done:
+                if usage is not None:
+                    calls.append(usage)
+                if exc is not None:
+                    call_errors.append(f"{type(exc).__name__}: {str(exc)[:200]}")
+                replies.update({str(r["id"]): r for r in out})
 
             for it in work_items:
                 r = replies.get(it["id"])
@@ -1939,6 +1993,8 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Vision model (default: settings.models.audit_math, else claude-sonnet-5-6 with <=1 vendor / claude-opus-5-6 with >=2)",
     )
+    ap.add_argument("--effort", choices=platform_config.EFFORT_LEVELS, default=None,
+                    help="reasoning effort (default: settings.models.audit_math, else the CLI's own)")
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--dry-run", action="store_true", help="census and page mapping only; no model calls")
     ap.add_argument("--verify-tex-tags", action="store_true", help="zero-token check for TeX-derived papers")
@@ -1959,7 +2015,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--apply-pack cannot be combined with --dry-run or --verify-tex-tags")
     try:
         settings = platform_config.load_user_settings(strict=True)
-        resolved_model = resolve_audit_math_model(a.model, settings=settings)
+        attempts = resolve_audit_math_candidates(a.model, a.effort, settings=settings)
+        resolved_model = attempts[0]["model"]
         if not is_tex_source(a.paper_dir) and platform_config.is_lightweight_model(resolved_model):
             raise ValueError(f"audit-math refuses lightweight model {resolved_model!r}; configure Sonnet or Opus")
         _normalize_reuse_cache_models(a.reuse_cache_model)
@@ -1989,8 +2046,10 @@ def main(argv: list[str] | None = None) -> int:
         if res.get("needs_next_round"):
             return 10
         return 0 if res.get("passed") else 1
-    report = audit_math(a.paper_dir, model=resolved_model, dry_run=a.dry_run, workers=a.workers,
-                        use_cache=not a.no_cache, settings=settings, reuse_cache_models=a.reuse_cache_model)
+    # Naming the model pins it, so it is passed on only when there is nothing to fall back to.
+    report = audit_math(a.paper_dir, model=resolved_model if len(attempts) == 1 else None, effort=a.effort,
+                        dry_run=a.dry_run, workers=a.workers, use_cache=not a.no_cache, settings=settings,
+                        reuse_cache_models=a.reuse_cache_model)
     print(json.dumps({k: v for k, v in report.items() if k not in ("canaries", "source_erratum_suspects")},
                      ensure_ascii=False, indent=2))
     return 0 if report["passed"] or a.dry_run else 1

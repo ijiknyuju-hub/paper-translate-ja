@@ -210,11 +210,12 @@ def resolve_vault_papers_dir() -> Path:
 
 # ---------------------------------------------------------------- user settings and available LLMs
 
-SETTING_KEYS = ("api_model", "vault_dir", "default_audit_mode", "models")
+SETTING_KEYS = ("api_model", "vault_dir", "default_audit_mode", "allow_payg_api", "models")
 MODEL_STAGES = ("auto_fill", "audit_math", "auto_glossary", "audit_primary", "audit_verifier")
 VISION_CLAUDE_STAGES = ("auto_fill", "audit_math")
 KNOWN_LLM_BACKENDS = ("claude", "gemini", "openai", "anthropic", "codex")
 VALID_AUDIT_MODES = ("auto", "cross", "single")
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 AUTO_FILL_DEFAULT_MODEL = "claude-sonnet-5-6"
 AUDIT_MATH_DEFAULT_MODEL = "claude-opus-5-6"
 SINGLE_CLAUDE_MODEL = "claude-sonnet-5-6"
@@ -246,72 +247,144 @@ def resolve_settings_path(*, strict: bool = False) -> tuple[Path | None, list[Pa
     return next((p for p in paths if p.is_file()), None), paths
 
 
-def validate_models_config(raw_models) -> dict[str, dict[str, str | None]]:
-    """Validate and normalize `settings['models']` -> `{stage: {'llm': str|None, 'model': str|None}}`."""
+def _parse_effort(value, label: str) -> str | None:
+    if value is None:
+        return None
+    effort = value.strip().lower() if isinstance(value, str) else value
+    if effort not in EFFORT_LEVELS:
+        raise ValueError(f"{label}: effort must be one of {', '.join(EFFORT_LEVELS)}: {value!r}")
+    return effort
+
+
+def _split_effort(text: str, label: str) -> tuple[str, str | None]:
+    """Split `<model>@<effort>`; an all-digit suffix is a dated model version (`model@20250514`), not an effort."""
+    head, sep, tail = text.rpartition("@")
+    if not sep or tail.strip().isdigit():
+        return text, None
+    return head.strip(), _parse_effort(tail, label)
+
+
+def _clean_name(value, label: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    cleaned = value.strip()
+    return cleaned if cleaned and cleaned.lower() != "auto" else None
+
+
+def _normalize_candidate(stage: str, entry, label: str) -> dict[str, str | None] | None:
+    """One `{llm, model, effort}` object or `<llm>:<model>[@<effort>]` string; None when it means `auto`."""
+    if isinstance(entry, str):
+        text = entry.strip()
+        if not text or text.lower() == "auto":
+            return None
+        text, effort = _split_effort(text, label)
+        if ":" in text:
+            llm, model = (part.strip() for part in text.split(":", 1))
+            if llm not in KNOWN_LLM_BACKENDS:
+                raise ValueError(f"{label}: unknown llm backend {llm!r}")
+        elif stage in VISION_CLAUDE_STAGES:
+            llm, model = "claude", text
+        else:
+            raise ValueError(f"{label}: string value must be '<llm>:<model>[@<effort>]' or an object "
+                             "{\"llm\": ..., \"model\": ..., \"effort\": ...}")
+        model = _clean_name(model, f"{label}.model")
+    elif isinstance(entry, dict):
+        bad_keys = sorted(set(map(str, entry)) - {"llm", "model", "effort"})
+        if bad_keys:
+            raise ValueError(f"{label}: unexpected key(s) {', '.join(bad_keys)} "
+                             "(only 'llm', 'model' and 'effort' are allowed)")
+        llm = _clean_name(entry.get("llm"), f"{label}.llm")
+        model = _clean_name(entry.get("model"), f"{label}.model")
+        effort = _parse_effort(entry.get("effort"), label)
+    else:
+        raise ValueError(f"{label} must be an object {{\"llm\": ..., \"model\": ..., \"effort\": ...}} "
+                         "or '<llm>:<model>[@<effort>]'")
+
+    if stage in VISION_CLAUDE_STAGES:
+        if llm not in (None, "claude"):
+            raise ValueError(f"{label}.llm must be 'claude' (Vision stages require Claude CLI)")
+        llm = "claude"
+    elif llm is not None and llm not in KNOWN_LLM_BACKENDS:
+        raise ValueError(f"{label}.llm must be one of {', '.join(KNOWN_LLM_BACKENDS)}: {llm!r}")
+    elif model is not None and llm is None:
+        raise ValueError(f"{label}: 'llm' is required when 'model' is specified")
+    if llm is None and model is None and effort is None:
+        return None
+    return {"llm": llm, "model": model, "effort": effort}
+
+
+def validate_models_config(raw_models) -> dict[str, dict]:
+    """Validate and normalize `settings['models']`.
+
+    Each stage takes one candidate or a priority-ordered list of candidates and becomes
+    `{'llm', 'model', 'effort', 'candidates': [{'llm', 'model', 'effort'}, ...]}`, where the top-level
+    values repeat the first candidate."""
     if not isinstance(raw_models, dict):
-        raise ValueError("'models' must be a JSON object mapping stage names to {llm, model}")
+        raise ValueError("'models' must be a JSON object mapping stage names to {llm, model, effort} or a list of them")
     unknown_stages = sorted(set(raw_models) - set(MODEL_STAGES))
     if unknown_stages:
         raise ValueError(f"unknown stage(s) in models: {', '.join(unknown_stages)} "
                          f"(allowed: {', '.join(MODEL_STAGES)})")
-    normalized: dict[str, dict[str, str | None]] = {}
+    normalized: dict[str, dict] = {}
     for stage, entry in raw_models.items():
         if entry is None:
             continue
-        llm_val: str | None = None
-        model_val: str | None = None
-        if isinstance(entry, str):
-            text = entry.strip()
-            if not text or text.lower() == "auto":
-                continue
-            if ":" in text:
-                cand_llm, cand_model = text.split(":", 1)
-                if cand_llm.strip() in KNOWN_LLM_BACKENDS:
-                    llm_val = cand_llm.strip()
-                    model_val = cand_model.strip() or None
-                else:
-                    raise ValueError(f"models.{stage}: unknown llm backend {cand_llm.strip()!r}")
-            elif stage in VISION_CLAUDE_STAGES:
-                llm_val, model_val = "claude", text
-            else:
-                raise ValueError(
-                    f"models.{stage}: string value must be '<llm>:<model>' or an object {{\"llm\": ..., \"model\": ...}}"
-                )
-        elif isinstance(entry, dict):
-            bad_keys = sorted(set(entry) - {"llm", "model"})
-            if bad_keys:
-                raise ValueError(f"models.{stage}: unexpected key(s) {', '.join(map(str, bad_keys))} "
-                                 "(only 'llm' and 'model' are allowed)")
-            raw_llm = entry.get("llm")
-            raw_model = entry.get("model")
-            if raw_llm is not None:
-                if not isinstance(raw_llm, str):
-                    raise ValueError(f"models.{stage}.llm must be a string")
-                cleaned_llm = raw_llm.strip()
-                if cleaned_llm and cleaned_llm.lower() != "auto":
-                    llm_val = cleaned_llm
-            if raw_model is not None:
-                if not isinstance(raw_model, str):
-                    raise ValueError(f"models.{stage}.model must be a string")
-                cleaned_model = raw_model.strip()
-                if cleaned_model and cleaned_model.lower() != "auto":
-                    model_val = cleaned_model
+        candidates: list[dict[str, str | None]] = []
+        if isinstance(entry, list):
+            for n, item in enumerate(entry):
+                label = f"models.{stage}[{n}]"
+                cand = _normalize_candidate(stage, item, label)
+                if cand is None or cand["llm"] is None:
+                    raise ValueError(f"{label}: a candidate must name an llm backend")
+                if cand not in candidates:
+                    candidates.append(cand)
         else:
-            raise ValueError(f"models.{stage} must be an object {{\"llm\": ..., \"model\": ...}} or '<llm>:<model>'")
-
-        if stage in VISION_CLAUDE_STAGES:
-            if llm_val not in (None, "claude"):
-                raise ValueError(f"models.{stage}.llm must be 'claude' (Vision stages require Claude CLI)")
-            llm_val = "claude"
-        else:
-            if llm_val is not None and llm_val not in KNOWN_LLM_BACKENDS:
-                raise ValueError(f"models.{stage}.llm must be one of {', '.join(KNOWN_LLM_BACKENDS)}: {llm_val!r}")
-            if model_val is not None and llm_val is None:
-                raise ValueError(f"models.{stage}: 'llm' is required when 'model' is specified")
-
-        if llm_val is not None or model_val is not None:
-            normalized[stage] = {"llm": llm_val, "model": model_val}
+            cand = _normalize_candidate(stage, entry, f"models.{stage}")
+            candidates = [cand] if cand else []
+        if candidates:
+            normalized[stage] = {**candidates[0], "candidates": candidates}
     return normalized
+
+
+def resolve_stage_candidates(stage: str, settings: dict | None = None) -> list[dict]:
+    """Configured candidates of `stage` in priority order ([] when unset). `settings=None` reads the settings file."""
+    if stage not in MODEL_STAGES:
+        raise ValueError(f"unknown stage {stage!r} (allowed: {', '.join(MODEL_STAGES)})")
+    if settings is None:
+        settings = load_user_settings()
+    entry = (settings.get("models") or {}).get(stage)
+    if not entry:
+        return []
+    if not (isinstance(entry, dict) and "candidates" in entry):  # settings built by hand, not by load_user_settings
+        entry = validate_models_config({stage: entry}).get(stage) or {"candidates": []}
+    return [dict(c) for c in entry["candidates"]]
+
+
+def stage_attempts(stage: str, llm: str | None = None, model: str | None = None, effort: str | None = None, *,
+                   settings: dict | None = None) -> list[dict]:
+    """Candidates to try after CLI overrides, never empty; `llm`/`model` None means "use the caller's default".
+
+    An explicit model pins a single attempt, an explicit backend keeps only that backend's candidates, and an
+    explicit effort replaces the configured one."""
+    llm = None if llm in (None, "", "auto") else llm
+    cands = resolve_stage_candidates(stage, settings or {})
+    if model:
+        same = next((c for c in cands if c["model"] == model and llm in (None, c["llm"])), None)
+        attempts = [same or {"llm": llm or (cands[0]["llm"] if cands else None), "model": model, "effort": None}]
+    elif llm:
+        attempts = [{**c, "llm": llm} for c in cands if c["llm"] in (None, llm)]
+    else:
+        attempts = cands
+    attempts = attempts or [{"llm": llm, "model": None, "effort": None}]
+    return [{**c, "effort": effort or c["effort"]} for c in attempts]
+
+
+def describe_candidate(cand: dict) -> str:
+    """`llm:model@effort` for messages."""
+    text = f"{cand.get('llm') or 'auto'}:{cand.get('model') or 'default'}"
+    return f"{text}@{cand['effort']}" if cand.get("effort") else text
 
 
 def inspect_user_settings() -> dict:
@@ -333,7 +406,7 @@ def inspect_user_settings() -> dict:
 
 def load_user_settings(*, strict: bool = False) -> dict:
     """Non-secret settings only; anything that looks like a credential is ignored.
-    With `strict=True`, malformed JSON or invalid `models`/`default_audit_mode` raises ValueError."""
+    With `strict=True`, malformed JSON or invalid `models`/`default_audit_mode`/`allow_payg_api` raises ValueError."""
     path, _ = resolve_settings_path(strict=strict)
     if path is None:
         return {}
@@ -361,6 +434,12 @@ def load_user_settings(*, strict: bool = False) -> dict:
             out.pop("default_audit_mode", None)
         else:
             out["default_audit_mode"] = mode
+    if "allow_payg_api" in out and not isinstance(out["allow_payg_api"], bool):
+        bad = out.pop("allow_payg_api")
+        if bad is not None:
+            if strict:
+                raise ValueError(f"{path}: allow_payg_api must be true or false: {bad!r}")
+            print(f"[warn] {path}: ignoring invalid allow_payg_api {bad!r}", file=sys.stderr)
     if "models" in data and data["models"] is not None:
         try:
             out["models"] = validate_models_config(data["models"])
@@ -408,7 +487,8 @@ def check_cli_auth(name: str, timeout: int = 10) -> tuple[bool, str]:
     if cmd is None:  # `gemini` has no fast non-interactive auth command
         return True, "not checked"
     try:
-        res = run_utf8(cmd, timeout=timeout)
+        sub_env = cli_subprocess_env()
+        res = run_utf8(cmd, timeout=timeout) if sub_env is None else run_utf8(cmd, timeout=timeout, env=sub_env)
     except subprocess.TimeoutExpired:
         return False, f"status check timed out after {timeout}s"
     except OSError as exc:
@@ -425,8 +505,34 @@ def check_cli_auth(name: str, timeout: int = 10) -> tuple[bool, str]:
     return True, "logged in"
 
 
-def detect_available_llms(check_auth: bool = True) -> dict:
-    """Backends for automatic selection; installed but logged-out CLIs go to `unauthenticated`."""
+PAYG_API_KEYS = (("ANTHROPIC_API_KEY", "anthropic"), ("OPENAI_API_KEY", "openai"))
+
+
+def payg_api_allowed() -> bool:
+    """Whether automatic selection may use pay-as-you-go API keys: PAPER_JA_ALLOW_PAYG_API, then settings, else no."""
+    env = os.environ.get("PAPER_JA_ALLOW_PAYG_API", "").strip().lower()
+    if env in ("1", "true"):
+        return True
+    if env in ("0", "false"):
+        return False
+    return load_user_settings().get("allow_payg_api", False) is True
+
+
+def cli_subprocess_env() -> dict[str, str] | None:
+    """Strip PAYG API keys for subscription CLIs (`claude`, `codex`) unless `allow_payg_api` is enabled."""
+    if payg_api_allowed() or not any(os.environ.get(k, "").strip() for k, _ in PAYG_API_KEYS):
+        return None
+    cleaned = dict(os.environ)
+    for key, _ in PAYG_API_KEYS:
+        cleaned.pop(key, None)
+    return cleaned
+
+
+def detect_available_llms(check_auth: bool = True, *, allow_payg_api: bool | None = None) -> dict:
+    """Backends for automatic selection; installed but logged-out CLIs go to `unauthenticated`.
+
+    API keys that would bill per use are left out and listed in `payg_skipped` unless `allow_payg_api` is on.
+    An explicit `--llm anthropic` or `models` entry does not go through this function and keeps working."""
     found, unauthenticated = [], []
     for name, vendor in (("claude", "anthropic"), ("agy", "google"), ("gemini", "google"), ("codex", "openai")):
         if not shutil.which(name):
@@ -437,9 +543,11 @@ def detect_available_llms(check_auth: bool = True) -> dict:
         found.append((name, vendor))
     if any(u["cli"] == "agy" for u in unauthenticated):  # the gemini backend runs `agy` whenever it is on PATH
         found = [f for f in found if f[0] != "gemini"]
-    found += [(name, name) for env, name in (("ANTHROPIC_API_KEY", "anthropic"), ("OPENAI_API_KEY", "openai"))
-              if os.environ.get(env, "").strip()]
+    payg = [name for env, name in PAYG_API_KEYS if os.environ.get(env, "").strip()]
+    if payg and (payg_api_allowed() if allow_payg_api is None else allow_payg_api):
+        found += [(name, name) for name in payg]
+        payg = []
     vendors = {vendor for _, vendor in found}
     mode = "cross" if len(vendors) >= 2 else ("single" if vendors else "none")
     return {"backends": [name for name, _ in found], "vendors": sorted(vendors), "default_mode": mode,
-            "unauthenticated": unauthenticated}
+            "unauthenticated": unauthenticated, "payg_skipped": payg}
