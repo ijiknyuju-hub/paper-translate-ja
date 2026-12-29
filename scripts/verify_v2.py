@@ -33,6 +33,11 @@ RAW_TEX_RE = re.compile(
 # Leftovers that must not survive even in verbatim reference lists.
 REF_LEAK_RE = re.compile(r"\\(?:begin|end)(?=[A-Z])[A-Za-z]+|\\makecell(?![A-Za-z])|\\penalty\s*-?\d+|\(\?\)")
 YEAR_RE = re.compile(r"(?<![0-9A-Za-z])(?:19|20)\d{2}[a-z]?(?![0-9A-Za-z])")
+
+
+def _extract_years(text: str) -> Counter[str]:
+    """Extract citation years, normalizing English decade plurals (`1940s` -> `1940`) to match Japanese `1940年代`."""
+    return Counter(y[:-1] if len(y) == 5 and y.endswith("0s") else y for y in YEAR_RE.findall(text))
 NUM_RE = re.compile(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?![A-Za-z0-9_])")
 SIGNED_NUM_RE = re.compile(r"(?<![A-Za-z0-9_.])[-−]?\d+(?:\.\d+)?(?![A-Za-z0-9_])")
 MATH_DAMAGE_RE = re.compile(r"\\tilde\{\s*\}|\\hat\{\s*\}|\\bar\{\s*\}|\\frac\{\s*,|⟦MC:")
@@ -477,8 +482,8 @@ def verify_paper(paper_dir: Path, strict: bool = False) -> dict:
                     # B3: Paragraph-level Counter citation year check
                     e_no_ph = strip_cell_math_spans(PLACEHOLDER_RE.sub("", ep))
                     j_no_ph = strip_cell_math_spans(PLACEHOLDER_RE.sub("", jp))
-                    en_years = Counter(YEAR_RE.findall(e_no_ph))
-                    ja_years = Counter(YEAR_RE.findall(j_no_ph))
+                    en_years = _extract_years(e_no_ph)
+                    ja_years = _extract_years(j_no_ph)
                     miss_years = en_years - ja_years
                     extra_years = ja_years - en_years
                     if miss_years:
@@ -540,8 +545,8 @@ def verify_paper(paper_dir: Path, strict: bool = False) -> dict:
                 if eligible >= 2 and (ok_len / eligible) < 0.90:
                     errors.append(f"{stem}: anti-compression FAIL ({ok_len}/{eligible} long paragraphs >= 1.5 chars/word)")
             else:
-                en_years = Counter(YEAR_RE.findall(strip_cell_math_spans(PLACEHOLDER_RE.sub("", en_txt))))
-                ja_years = Counter(YEAR_RE.findall(strip_cell_math_spans(PLACEHOLDER_RE.sub("", ja_txt))))
+                en_years = _extract_years(strip_cell_math_spans(PLACEHOLDER_RE.sub("", en_txt)))
+                ja_years = _extract_years(strip_cell_math_spans(PLACEHOLDER_RE.sub("", ja_txt)))
                 miss_years = en_years - ja_years
                 extra_years = ja_years - en_years
                 if miss_years:

@@ -216,10 +216,14 @@ def test_structural_equation_breaking_preserves_superscript_signs() -> None:
 def test_a2_a3_a6_a7_a8_skill_simplification_guards() -> None:
     from math_extract_v2 import apply_v2_draft
     from paper_ja_v2 import cmd_adopt, cmd_mark_audited
-    from verify_v2 import YEAR_RE, verify_paper
+    from verify_v2 import YEAR_RE, _extract_years, verify_paper
 
     # A6: YEAR_RE matches years followed immediately by Japanese kanji (`2021年`)
     assert "2021" in YEAR_RE.findall("Satsukawa (2021年) の結果"), "YEAR_RE failed on 2021年"
+    # English decade plurals (`1940s`, `1970s`) match Japanese `1940年代`, while `2025a`/`1990b` stay distinct.
+    assert _extract_years("in the 1940s and 1970s (Liu et al., 2025a, 2025b)") == _extract_years(
+        "1940年代と1970年代に（Liu et al., 2025a, 2025b）"
+    )
 
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
