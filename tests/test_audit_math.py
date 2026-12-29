@@ -474,6 +474,48 @@ class AuditMathTest(unittest.TestCase):
             rc_err = paper_ja.main(["auto-fill", str(self.paper)])
         self.assertEqual(rc_err, 1)
 
+    def test_paragraph_spanning_full_page_float_keeps_span_near_hint(self):
+        pdir = Path(self.tmp.name) / "float_span"
+        for d in ("sections", "ja/parts", "rebuild", "meta"):
+            (pdir / d).mkdir(parents=True)
+        pdf = pdir / "source.pdf"
+        with fitz.open() as doc:
+            p1 = doc.new_page()
+            p1.insert_text((60, 100), "First unique opening sentence anchored clearly on page one before float.")
+            p2 = doc.new_page()
+            p2.insert_text((60, 100), "Table 9 full page floating table content only.")
+            p3 = doc.new_page()
+            p3.insert_text((60, 100), "Continuation tail after the full page float with x and y.")
+            p3.insert_text((60, 140), "Next unique anchored paragraph starting cleanly on page three.")
+            p4 = doc.new_page()
+            p4.insert_text((60, 100), "Adjacent page four anchored paragraph right after page three.")
+            for idx in range(5, 8):
+                doc.new_page().insert_text((60, 100), f"Filler float page {idx}.")
+            p8 = doc.new_page()
+            p8.insert_text((60, 100), "Far anchored paragraph four pages later on page eight.")
+            doc.save(pdf)
+        (pdir / "SOURCE.txt").write_text(f"{pdf}\n", encoding="utf-8")
+        paras = [
+            "First unique opening sentence anchored clearly on page one before float and ⟦IM:im001⟧.",
+            "Next unique anchored paragraph starting cleanly on page three with ⟦IM:im002⟧.",
+            "Adjacent page four anchored paragraph right after page three with ⟦IM:im003⟧.",
+            "Far anchored paragraph four pages later on page eight.",
+        ]
+        (pdir / "sections/01-body.txt").write_text("\n\n".join(paras) + "\n", encoding="utf-8")
+        (pdir / "rebuild/inline-math.json").write_text(
+            json.dumps({"inline": {"im001": "x + y", "im002": "a + b", "im003": "u + v"}}), encoding="utf-8"
+        )
+        (pdir / "rebuild/equations.json").write_text(json.dumps({"equations": {}}), encoding="utf-8")
+        with fitz.open(pdf) as doc:
+            col = am.collect_items(pdir, doc)
+        by_ref = {it["ref"]: it for it in col["items"]}
+        self.assertEqual(by_ref["im001"]["page"], 1)
+        self.assertIn(3, by_ref["im001"].get("near_hint", []))
+        self.assertEqual(by_ref["im002"]["page"], 3)
+        self.assertEqual(by_ref["im002"].get("near_hint", []), [])
+        self.assertEqual(by_ref["im003"]["page"], 4)
+        self.assertEqual(by_ref["im003"].get("near_hint", []), [])
+
 
 if __name__ == "__main__":
     unittest.main()

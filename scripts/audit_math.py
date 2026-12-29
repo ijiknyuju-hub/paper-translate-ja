@@ -339,7 +339,16 @@ def collect_items(paper_dir: Path, doc) -> dict:
 
     for g_idx, (stem, p_i, para) in enumerate(flat_paras):
         if direct_pages[g_idx] is not None:
-            near_p, span_hint = direct_pages[g_idx], []
+            near_p = direct_pages[g_idx]
+            next_p = next(
+                (direct_pages[j] for j in range(g_idx + 1, min(len(flat_paras), g_idx + 31)) if direct_pages[j] is not None),
+                None,
+            )
+            span_hint = (
+                [p for p in range(near_p + 1, next_p + 1)]
+                if next_p is not None and 1 < next_p - near_p <= 3
+                else []
+            )
         else:
             near_p, span_hint = near_global(g_idx)
         for t_key in re.findall(r"⟦TABLE:([A-Za-z0-9._-]+)⟧", para):
